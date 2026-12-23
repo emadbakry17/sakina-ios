@@ -1,0 +1,46 @@
+name: Sakina
+options:
+  bundleIdPrefix: org.neocities.alsakina
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Sakina:
+    type: application
+    platform: iOS
+    sources:
+      - Sakina
+    dependencies:
+      - target: SakinaWidget
+        embed: true
+    info:
+      path: Sakina/Info.plist
+      properties:
+        CFBundleDisplayName: سكينة
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+  SakinaWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - SakinaWidget
+    info:
+      path: SakinaWidget/Info.plist
+      properties:
+        CFBundleDisplayName: مواقيت الصلاة
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
