@@ -21,6 +21,7 @@ targets:
       path: Sakina/Info.plist
       properties:
         CFBundleDisplayName: Sakina
+        NSLocationWhenInUseUsageDescription: "تستخدم سكينة موقعك أثناء استخدام التطبيق فقط لحساب مواقيت الصلاة والأذان بدقة في مدينتك."
         CFBundleURLTypes:
           - CFBundleURLName: org.neocities.alsakina.sakina
             CFBundleURLSchemes: [sakina]
@@ -32,8 +33,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
   SakinaWidget:
@@ -55,6 +56,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "1"
