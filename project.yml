@@ -20,7 +20,7 @@ targets:
     info:
       path: Sakina/Info.plist
       properties:
-        CFBundleDisplayName: سكينة
+        CFBundleDisplayName: Sakina
         CFBundleURLTypes:
           - CFBundleURLName: org.neocities.alsakina.sakina
             CFBundleURLSchemes: [sakina]
@@ -49,7 +49,7 @@ targets:
     info:
       path: SakinaWidget/Info.plist
       properties:
-        CFBundleDisplayName: مواقيت الصلاة
+        CFBundleDisplayName: Sakina Widget
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
