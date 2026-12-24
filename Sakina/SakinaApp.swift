@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreLocation
 import WebKit
 import UserNotifications
 import WidgetKit
@@ -62,12 +63,45 @@ struct WebView: UIViewRepresentable {
         if pendingAction != nil { context.coordinator.performWhenReady() }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler,
+                             CLLocationManagerDelegate {
         // Bridge: mirror the page player's current track/position into the
         // shared App Group so widget AudioPlaybackIntents can play/pause/next
         // natively WITHOUT opening the app.
         static let bridgeJS = """
         (function(){if(window.__sakinaBridge)return;window.__sakinaBridge=1;
+        // Native location: replace the web geolocation API inside the app
+        // so tapping «موقعي الحالي» shows the real iOS When-In-Use prompt
+        // (Allow Once / While Using / Don't Allow) instead of the page
+        // searching forever. Native replies via __sakinaLocationResult /
+        // __sakinaLocationError; the page code is unchanged.
+        var locCallbacks=[];
+        window.__sakinaLocationResult=function(lat,lng,acc){
+          var cbs=locCallbacks;locCallbacks=[];
+          var pos={coords:{latitude:lat,longitude:lng,accuracy:acc||0,
+            altitude:null,altitudeAccuracy:null,heading:null,speed:null},
+            timestamp:Date.now()};
+          cbs.forEach(function(c){try{if(c.ok)c.ok(pos);}catch(e){}});
+          try{document.dispatchEvent(new CustomEvent('sakina-location',
+            {detail:pos.coords}));}catch(e){}};
+        window.__sakinaLocationError=function(code,msg){
+          var cbs=locCallbacks;locCallbacks=[];
+          var err={code:code,message:msg||'',PERMISSION_DENIED:1,
+            POSITION_UNAVAILABLE:2,TIMEOUT:3};
+          cbs.forEach(function(c){try{if(c.err)c.err(err);}catch(e){}});};
+        function requestNativeLocation(ok,err){
+          locCallbacks.push({ok:ok,err:err});
+          try{window.webkit.messageHandlers.sakinaNative
+            .postMessage({type:'requestLocation'});}
+          catch(e){window.__sakinaLocationError(2,'الموقع مش متاح');}}
+        window.__sakinaRequestLocation=function(){
+          requestNativeLocation(null,null);};
+        try{Object.defineProperty(navigator,'geolocation',{configurable:true,
+          value:{getCurrentPosition:function(ok,err){
+                   requestNativeLocation(ok,err);},
+                 watchPosition:function(ok,err){
+                   requestNativeLocation(ok,err);return 1;},
+                 clearWatch:function(){}}});}catch(e){}
         function send(){try{var a=document.getElementById('audio');if(!a)return;
         var src=a.currentSrc||a.src;if(!src)return;
         var m=navigator.mediaSession&&navigator.mediaSession.metadata;
@@ -83,8 +117,11 @@ struct WebView: UIViewRepresentable {
         """
         func userContentController(_ c: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
-            guard let b = message.body as? [String: Any],
-                  let url = b["url"] as? String, !url.isEmpty else { return }
+            guard let b = message.body as? [String: Any] else { return }
+            if (b["type"] as? String) == "requestLocation" {
+                requestNativeLocation(); return
+            }
+            guard let url = b["url"] as? String, !url.isEmpty else { return }
             let artwork = b["artwork"] as? String
             let track = SakinaTrack(title: b["title"] as? String ?? "سكينة",
                                     reciter: b["reciter"] as? String ?? "", url: url,
@@ -104,7 +141,83 @@ struct WebView: UIViewRepresentable {
         private var lastTitle = ""
         private var lastPlaying = false
         private var attempts = 0
-        init(_ parent: WebView) { self.parent = parent }
+        private let locationManager = CLLocationManager()
+        private var locationPending = false
+        init(_ parent: WebView) {
+            self.parent = parent
+            super.init()
+            locationManager.delegate = self
+            // City-level accuracy is plenty for prayer times and is
+            // kinder to the battery than best-accuracy GPS.
+            locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        }
+
+        // MARK: Native location (When In Use only, on explicit tap)
+        func requestNativeLocation() {
+            switch locationManager.authorizationStatus {
+            case .notDetermined:
+                // Shows the system prompt: Allow Once / While Using App /
+                // Don't Allow, with the Arabic usage description.
+                locationPending = true
+                locationManager.requestWhenInUseAuthorization()
+            case .authorizedWhenInUse, .authorizedAlways:
+                locationPending = true
+                locationManager.requestLocation()
+            case .denied, .restricted:
+                sendLocationError(code: 1, message:
+                    "الموقع مقفول لسكينة من إعدادات الآيفون، فعّله من الخصوصية والأمان ← خدمات الموقع، أو اختر مدينة يدويًا")
+            @unknown default:
+                sendLocationError(code: 2, message: "الموقع مش متاح دلوقتي")
+            }
+        }
+        func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+            guard locationPending else { return }
+            switch manager.authorizationStatus {
+            case .authorizedWhenInUse, .authorizedAlways:
+                manager.requestLocation()
+            case .denied, .restricted:
+                locationPending = false
+                sendLocationError(code: 1, message:
+                    "ما قدرتش أحدد موقعك من غير إذن، اختر مدينة يدويًا")
+            default: break
+            }
+        }
+        func locationManager(_ manager: CLLocationManager,
+                             didUpdateLocations locations: [CLLocation]) {
+            guard let loc = locations.last else { return }
+            locationPending = false
+            let lat = loc.coordinate.latitude, lng = loc.coordinate.longitude
+            SakinaLocation.save(latitude: lat, longitude: lng)
+            // Adhan schedule + widgets now follow the user's real city.
+            PrayerScheduler.scheduleAll()
+            WidgetCenter.shared.reloadAllTimelines()
+            let acc = max(loc.horizontalAccuracy, 0)
+            webView?.evaluateJavaScript(
+                "window.__sakinaLocationResult && " +
+                "window.__sakinaLocationResult(\(lat), \(lng), \(acc))",
+                completionHandler: nil)
+        }
+        func locationManager(_ manager: CLLocationManager,
+                             didFailWithError error: Error) {
+            guard locationPending else { return }
+            locationPending = false
+            if let clError = error as? CLError, clError.code == .denied {
+                sendLocationError(code: 1, message:
+                    "ما قدرتش أحدد موقعك من غير إذن، اختر مدينة يدويًا")
+            } else {
+                sendLocationError(code: 2, message:
+                    "ما قدرتش أحدد موقعك، اختر مدينة يدويًا")
+            }
+        }
+        private func sendLocationError(code: Int, message: String) {
+            let escaped = message
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "'", with: "\\'")
+            webView?.evaluateJavaScript(
+                "window.__sakinaLocationError && " +
+                "window.__sakinaLocationError(\(code), '\(escaped)')",
+                completionHandler: nil)
+        }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             pageLoaded = true
             if parent.pendingAction != nil { performWhenReady() }
