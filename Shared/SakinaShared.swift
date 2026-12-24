@@ -10,19 +10,100 @@ import UserNotifications
 // WITHOUT opening the app UI (iOS 17+).
 enum SakinaShared {
     // AltStore/SideStore rewrite app-group IDs with the signing team suffix,
-    // so read the actual granted group from the provisioning profile when
-    // present (app process), falling back to the declared ID.
+    // so read the actual granted group from the provisioning profile.
+    // CRITICAL: in the widget extension Bundle.main is the .appex, which has
+    // NO embedded.mobileprovision — the profile lives in the containing app
+    // bundle two levels up (…/Sakina.app/PlugIns/SakinaWidget.appex).
+    // Reading only Bundle.main made the widget fall back to the declared
+    // (rewritten-away) group, so it saw empty settings: adhan toggles lost
+    // and location back to the Riyadh default after every app close.
     static let appGroup: String = {
-        if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-           let data = try? Data(contentsOf: url),
-           let text = String(data: data, encoding: .isoLatin1),
-           let r = text.range(of: #"group\.[A-Za-z0-9._-]+"#, options: .regularExpression) {
-            return String(text[r])
+        var candidates: [URL] = []
+        if let u = Bundle.main.url(forResource: "embedded",
+                                   withExtension: "mobileprovision") {
+            candidates.append(u)
+        }
+        var dir = Bundle.main.bundleURL
+        for _ in 0..<4 {
+            dir = dir.deletingLastPathComponent()
+            candidates.append(dir.appendingPathComponent("embedded.mobileprovision"))
+        }
+        for url in candidates {
+            guard let data = try? Data(contentsOf: url),
+                  let text = String(data: data, encoding: .isoLatin1) else { continue }
+            let matches = text.matches(of: /group\.[A-Za-z0-9._-]+/)
+                .map { String($0.output) }
+            if let ours = matches.first(where: { $0.contains("alsakina") }) {
+                return ours
+            }
+            if let first = matches.first { return first }
         }
         return "group.org.neocities.alsakina.sakina"
     }()
-    static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroup) ?? .standard
+    /// Dual-write store: every write lands in BOTH the App Group suite
+    /// (shared app↔widget) and this process's standard defaults, and reads
+    /// fall back to standard (backfilling the suite). Settings therefore
+    /// survive app close/relaunch and a temporarily unreachable group;
+    /// they only reset on uninstall, like every native app.
+    static let defaults: UserDefaults = SakinaDefaults(suiteName: appGroup)
+}
+
+final class SakinaDefaults: UserDefaults, @unchecked Sendable {
+    private let suite: UserDefaults?
+    private let local: UserDefaults = .standard
+    init(suiteName: String) {
+        suite = UserDefaults(suiteName: suiteName)
+        super.init() // overrides below do all storage (suite + local)
+        // One-time merge: whichever side still has a known key wins the
+        // empty side, so pre-fix values are not lost.
+        for key in SakinaDefaults.knownKeys {
+            let inSuite = suite?.object(forKey: key)
+            let inLocal = local.object(forKey: key)
+            if inSuite == nil, let inLocal { suite?.set(inLocal, forKey: key) }
+            if inLocal == nil, let inSuite { local.set(inSuite, forKey: key) }
+        }
+    }
+    static let knownKeys = ["adhanMaster", "salawat-interval",
+        "adhan-Fajr", "adhan-Dhuhr", "adhan-Asr", "adhan-Maghrib", "adhan-Isha",
+        "adhkar-morning", "adhkar-evening",
+        "adhkar-morning-hour", "adhkar-morning-minute",
+        "adhkar-evening-hour", "adhkar-evening-minute",
+        "loc-lat", "loc-lng", "loc-city", "loc-updatedAt",
+        "queue", "index", "position", "isPlaying", "duration",
+        "updatedAt", "repeatOne"]
+    override func object(forKey defaultName: String) -> Any? {
+        if let v = suite?.object(forKey: defaultName) { return v }
+        if let v = local.object(forKey: defaultName) {
+            suite?.set(v, forKey: defaultName) // backfill shared suite
+            return v
+        }
+        return nil
+    }
+    override func set(_ value: Any?, forKey defaultName: String) {
+        suite?.set(value, forKey: defaultName)
+        local.set(value, forKey: defaultName)
+    }
+    override func removeObject(forKey defaultName: String) {
+        suite?.removeObject(forKey: defaultName)
+        local.removeObject(forKey: defaultName)
+    }
+    override func bool(forKey defaultName: String) -> Bool {
+        object(forKey: defaultName) as? Bool ?? false
+    }
+    override func integer(forKey defaultName: String) -> Int {
+        (object(forKey: defaultName) as? NSNumber)?.intValue ?? 0
+    }
+    override func double(forKey defaultName: String) -> Double {
+        (object(forKey: defaultName) as? NSNumber)?.doubleValue ?? 0
+    }
+    override func data(forKey defaultName: String) -> Data? {
+        object(forKey: defaultName) as? Data
+    }
+    override func string(forKey defaultName: String) -> String? {
+        object(forKey: defaultName) as? String
+    }
+    @discardableResult override func synchronize() -> Bool {
+        _ = suite?.synchronize(); return local.synchronize()
     }
 }
 
@@ -101,12 +182,15 @@ enum SakinaLocation {
               !(lat == 0 && lng == 0) else { return nil }
         return (lat, lng)
     }
-    static func save(latitude: Double, longitude: Double) {
+    static func save(latitude: Double, longitude: Double, city: String? = nil) {
         let d = SakinaShared.defaults
         d.set(latitude, forKey: "loc-lat")
         d.set(longitude, forKey: "loc-lng")
+        if let city, !city.isEmpty { d.set(city, forKey: "loc-city") }
         d.set(Date().timeIntervalSince1970, forKey: "loc-updatedAt")
+        d.synchronize()
     }
+    static var city: String? { SakinaShared.defaults.string(forKey: "loc-city") }
     /// AlAdhan timings URL for a date: by coordinates when we have a fix,
     /// otherwise the Riyadh/Umm al-Qura fallback.
     static func timingsURL(date: Date, method: Int) -> URL? {
@@ -268,17 +352,21 @@ enum SakinaNotify {
 
     static var adhanMaster: Bool {
         get { d.object(forKey: "adhanMaster") as? Bool ?? true }
-        set { d.set(newValue, forKey: "adhanMaster") }
+        set { d.set(newValue, forKey: "adhanMaster"); d.synchronize() }
     }
-    static func adhanOn(_ key: String) -> Bool {
-        adhanMaster && (d.object(forKey: "adhan-\(key)") as? Bool ?? true)
+    /// Per-prayer switch as the user set it (ignores the master switch).
+    static func rawAdhanOn(_ key: String) -> Bool {
+        d.object(forKey: "adhan-\(key)") as? Bool ?? true
     }
-    static func setAdhan(_ key: String, _ on: Bool) { d.set(on, forKey: "adhan-\(key)") }
+    static func adhanOn(_ key: String) -> Bool { adhanMaster && rawAdhanOn(key) }
+    static func setAdhan(_ key: String, _ on: Bool) {
+        d.set(on, forKey: "adhan-\(key)"); d.synchronize()
+    }
 
     static func adhkarOn(_ kind: String) -> Bool {
         d.object(forKey: "adhkar-\(kind)") as? Bool ?? true
     }
-    static func setAdhkar(_ kind: String, _ on: Bool) { d.set(on, forKey: "adhkar-\(kind)") }
+    static func setAdhkar(_ kind: String, _ on: Bool) { d.set(on, forKey: "adhkar-\(kind)"); d.synchronize() }
     static func adhkarTime(_ kind: String) -> (hour: Int, minute: Int) {
         let fallback = kind == "morning" ? (6, 0) : (17, 0)
         guard d.object(forKey: "adhkar-\(kind)-hour") != nil else { return fallback }
@@ -288,12 +376,13 @@ enum SakinaNotify {
     static func setAdhkarTime(_ kind: String, hour: Int, minute: Int) {
         d.set(hour, forKey: "adhkar-\(kind)-hour")
         d.set(minute, forKey: "adhkar-\(kind)-minute")
+        d.synchronize()
     }
 
     /// Salawat reminder interval in minutes; 0 = off (user picks in settings).
     static var salawatInterval: Int {
         get { d.integer(forKey: "salawat-interval") }
-        set { d.set(newValue, forKey: "salawat-interval") }
+        set { d.set(newValue, forKey: "salawat-interval"); d.synchronize() }
     }
 }
 
@@ -307,18 +396,30 @@ enum PrayerScheduler {
     static func scheduleAll() {
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { pending in
-            let ours = pending.map(\.identifier).filter {
-                $0.hasPrefix("prayer-") || $0.hasPrefix("adhkar-") || $0.hasPrefix("salawat-")
-            }
-            center.removePendingNotificationRequests(withIdentifiers: ours)
+            let ids = pending.map(\.identifier)
+            // Adhkar/salawat need no network: replace them immediately.
+            center.removePendingNotificationRequests(withIdentifiers: ids.filter {
+                $0.hasPrefix("adhkar-") || $0.hasPrefix("salawat-")
+            })
             scheduleAdhkar(center)
             scheduleSalawat(center)
-            guard SakinaNotify.adhanMaster else { return }
+            guard SakinaNotify.adhanMaster else {
+                center.removePendingNotificationRequests(withIdentifiers: ids.filter {
+                    $0.hasPrefix("prayer-")
+                })
+                return
+            }
+            // Adhan: only replace a day's notifications AFTER its timings
+            // are in hand (network or cache). The old code deleted every
+            // pending adhan first, so one failed fetch on app open silently
+            // cancelled the adhan until the next successful open.
             for dayOffset in 0..<7 {
                 guard let date = Calendar.current.date(byAdding: .day, value: dayOffset, to: Date())
                 else { continue }
                 fetchTimings(date: date) { timings in
-                    guard let timings else { return }
+                    guard let timings else { return } // keep existing schedule
+                    center.removePendingNotificationRequests(withIdentifiers:
+                        SakinaNotify.prayers.map { "prayer-\($0.0)-\(dayOffset)" })
                     for (key, arabic) in SakinaNotify.prayers where SakinaNotify.adhanOn(key) {
                         guard let t = timings[key],
                               let fire = makeDate(day: date, time: t), fire > Date()
@@ -401,13 +502,22 @@ enum PrayerScheduler {
     }
 
     static func fetchTimings(date: Date, completion: @escaping ([String: String]?) -> Void) {
+        let f = DateFormatter(); f.dateFormat = "dd-MM-yyyy"
+        let locKey = SakinaLocation.coordinate.map { "\(Int($0.latitude * 10))-\(Int($0.longitude * 10))" } ?? "riyadh"
+        let cacheKey = "timings-cache-\(locKey)-\(f.string(from: date))"
+        let cached = (SakinaShared.defaults.object(forKey: cacheKey)
+            as? [String: String])
         guard let url = SakinaLocation.timingsURL(date: date, method: method)
-        else { completion(nil); return }
+        else { completion(cached); return }
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let d = json["data"] as? [String: Any],
-                  let timings = d["timings"] as? [String: String] else { completion(nil); return }
+                  let timings = d["timings"] as? [String: String] else {
+                completion(cached) // offline: last known timings, not Riyadh reset
+                return
+            }
+            SakinaShared.defaults.set(timings, forKey: cacheKey)
             completion(timings)
         }.resume()
     }
@@ -430,7 +540,7 @@ struct SakinaToggleAdhanIntent: AppIntent {
     init() { prayer = "Fajr" }
     init(prayer: String) { self.prayer = prayer }
     func perform() async throws -> some IntentResult {
-        SakinaNotify.setAdhan(prayer, !SakinaNotify.adhanOn(prayer))
+        SakinaNotify.setAdhan(prayer, !SakinaNotify.rawAdhanOn(prayer))
         PrayerScheduler.scheduleAll()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
