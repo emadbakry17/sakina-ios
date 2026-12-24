@@ -2,13 +2,18 @@ name: Sakina
 options:
   bundleIdPrefix: org.neocities.alsakina
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
 targets:
   Sakina:
     type: application
     platform: iOS
     sources:
       - Sakina
+      - Shared
+    entitlements:
+      path: Sakina/Sakina.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.neocities.alsakina.sakina]
     dependencies:
       - target: SakinaWidget
         embed: true
@@ -23,6 +28,7 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [audio]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
@@ -35,6 +41,11 @@ targets:
     platform: iOS
     sources:
       - SakinaWidget
+      - Shared
+    entitlements:
+      path: SakinaWidget/SakinaWidget.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.neocities.alsakina.sakina]
     info:
       path: SakinaWidget/Info.plist
       properties:
