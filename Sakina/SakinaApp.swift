@@ -12,8 +12,12 @@ struct SakinaApp: App {
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ app: UIApplication, didFinishLaunchingWithOptions o: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            if granted { PrayerScheduler.scheduleAll() }
+        // Keep the launch path minimal: ask/schedule only after the first
+        // frame, so nothing here can take the app down before it opens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                if granted { PrayerScheduler.scheduleAll() }
+            }
         }
         return true
     }
@@ -25,10 +29,13 @@ struct ContentView: View {
     @State private var pendingAction: String?
     @State private var showNotifySettings = false
     var body: some View {
-        WebView(url: URL(string: "https://alsakina.neocities.org/prototype")!,
+        WebView(url: URL(string: "https://alsakina.neocities.org/prototype")
+                    ?? URL(fileURLWithPath: "/"),
                 pendingAction: $pendingAction)
             .ignoresSafeArea()
-            .onAppear { PrayerScheduler.scheduleAll(); WidgetCenter.shared.reloadAllTimelines() }
+            // Scheduling happens once, deferred, from AppDelegate —
+            // not again here on the appearance path.
+            .onAppear { WidgetCenter.shared.reloadAllTimelines() }
             .onOpenURL { url in
                 // Adhan settings are native (per-prayer + adhkar toggles);
                 // every other widget tap runs in the page, preserving the
@@ -245,15 +252,23 @@ struct WebView: UIViewRepresentable {
         private var lastTitle = ""
         private var lastPlaying = false
         private var attempts = 0
-        private let locationManager = CLLocationManager()
+        // Created lazily on the user's explicit location tap only —
+        // CoreLocation is never touched during app startup.
+        private var _locationManager: CLLocationManager?
+        private var locationManager: CLLocationManager {
+            if let m = _locationManager { return m }
+            let m = CLLocationManager()
+            m.delegate = self
+            // City-level accuracy is plenty for prayer times and is
+            // kinder to the battery than best-accuracy GPS.
+            m.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            _locationManager = m
+            return m
+        }
         private var locationPending = false
         init(_ parent: WebView) {
             self.parent = parent
             super.init()
-            locationManager.delegate = self
-            // City-level accuracy is plenty for prayer times and is
-            // kinder to the battery than best-accuracy GPS.
-            locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         }
 
         // MARK: Native location (When In Use only, on explicit tap)
