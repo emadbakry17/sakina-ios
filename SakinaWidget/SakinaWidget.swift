@@ -96,7 +96,9 @@ struct Provider: TimelineProvider {
         var artwork: Data? = nil
 
         group.enter()
-        let url = URL(string: "https://api.aladhan.com/v1/timingsByCity?city=Riyadh&country=Saudi%20Arabia&method=4")!
+        guard let url = SakinaLocation.timingsURL(date: Date(), method: 4) else {
+            completion([]); return
+        }
         URLSession.shared.dataTask(with: url) { data, _, _ in
             defer { group.leave() }
             guard let data,
