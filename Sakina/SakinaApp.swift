@@ -102,7 +102,100 @@ struct WebView: UIViewRepresentable {
                  watchPosition:function(ok,err){
                    requestNativeLocation(ok,err);return 1;},
                  clearWatch:function(){}}});}catch(e){}
-        function send(){try{var a=document.getElementById('audio');if(!a)return;
+
+        // In-app native controls (adhan / adhkar / salawat / location):
+        // rendered inside the page's prayer card so Dido controls them
+        // from inside the app, persisted natively in the App Group.
+        var nativeState=null;
+        function postNative(o){try{window.webkit.messageHandlers.sakinaNative.postMessage(o);}catch(e){}}
+        window.__sakinaNativeState=function(st){
+          nativeState=st;
+          try{localStorage.setItem('sakina-native-state',JSON.stringify(st));}catch(e){}
+          renderNativeControls(); applySavedLocation(false);
+          setTimeout(function(){applySavedLocation(true);},2500);
+        };
+        function applySavedLocation(again){
+          if(!nativeState||!nativeState.location)return;
+          var loc=nativeState.location;
+          try{document.dispatchEvent(new CustomEvent('sakina-location',
+            {detail:{latitude:loc.lat,longitude:loc.lng,accuracy:0}}));}catch(e){}
+          var box=document.getElementById('proto-prayer');
+          if(!box||box.dataset.nativeLoc===String(loc.lat)+','+String(loc.lng))return;
+          box.dataset.nativeLoc=String(loc.lat)+','+String(loc.lng);
+          fetch('https://api.aladhan.com/v1/timings?latitude='+loc.lat+
+                '&longitude='+loc.lng+'&method=4')
+            .then(function(r){return r.json();})
+            .then(function(j){
+              var t=j&&j.data&&j.data.timings;if(!t)return;
+              var names=[['Fajr','الفجر'],['Sunrise','الشروق'],['Dhuhr','الظهر'],
+                         ['Asr','العصر'],['Maghrib','المغرب'],['Isha','العشاء']];
+              var rows=names.map(function(n){
+                return '<tr><td>'+n[1]+'</td><td>'+String(t[n[0]]||'').slice(0,5)+'</td></tr>';
+              }).join('');
+              box.innerHTML='<div class="proto-small">مواقيت '+
+                (loc.city||'موقعك الحالي')+'</div>'+
+                '<table class="proto-table">'+rows+'</table>';
+            }).catch(function(){});
+        }
+        function row(label,inner){
+          return '<label style="display:flex;align-items:center;justify-content:space-between;gap:.6rem;padding:.45rem 0;border-bottom:1px solid rgba(128,128,128,.18)">'+
+            '<span>'+label+'</span>'+inner+'</label>';}
+        function toggle(key,on){
+          return '<input type="checkbox" data-native="'+key+'" '+(on?'checked':'')+
+            ' style="width:1.35rem;height:1.35rem;accent-color:#0b6b4f">';}
+        function renderNativeControls(){
+          if(!nativeState)return;
+          var card=document.getElementById('proto-prayer-card')||
+                   document.getElementById('prayer-card')||document.body;
+          var el=document.getElementById('sakina-native-controls');
+          if(!el){el=document.createElement('div');el.id='sakina-native-controls';
+            el.className='proto-card';
+            if(card===document.body)document.body.appendChild(el);
+            else card.parentNode.insertBefore(el,card.nextSibling);}
+          var st=nativeState;
+          var prayers=[['Fajr','الفجر'],['Dhuhr','الظهر'],['Asr','العصر'],
+                       ['Maghrib','المغرب'],['Isha','العشاء']];
+          var html='<h2>الأذان والأذكار</h2>';
+          html+=row('بث الأذان وقت كل صلاة',toggle('adhanMaster',st.adhanMaster));
+          prayers.forEach(function(pr){
+            html+=row('أذان '+pr[1],toggle('adhan-'+pr[0],st.adhan[pr[0]]));});
+          html+=row('أذكار الصباح',toggle('adhkar-morning',st.adhkarMorning));
+          html+=row('وقت أذكار الصباح','<input type="time" data-native-time="morning" value="'+st.adhkarMorningTime+'">');
+          html+=row('أذكار المساء',toggle('adhkar-evening',st.adhkarEvening));
+          html+=row('وقت أذكار المساء','<input type="time" data-native-time="evening" value="'+st.adhkarEveningTime+'">');
+          var opts=[[0,'إيقاف'],[15,'كل ١٥ دقيقة'],[30,'كل ٣٠ دقيقة'],[45,'كل ٤٥ دقيقة'],
+                    [60,'كل ساعة'],[90,'كل ساعة ونصف'],[120,'كل ساعتين'],[180,'كل ٣ ساعات']];
+          html+=row('الصلاة على النبي ﷺ','<select data-native-select="salawat">'+
+            opts.map(function(o){return '<option value="'+o[0]+'"'+
+              (st.salawat===o[0]?' selected':'')+'>'+o[1]+'</option>';}).join('')+'</select>');
+          html+='<div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem">'+
+            '<button class="proto-chip" data-native-btn="location">📍 '+
+              (st.location?('موقعك: '+(st.location.city||'محفوظ')):'تحديد موقعي')+'</button>'+
+            '<button class="proto-chip" data-native-btn="testAdhan">تجربة الأذان</button>'+
+            '<button class="proto-chip" data-native-btn="testSalawat">تجربة الصلاة على النبي</button></div>'+
+            '<p class="proto-small">الإعدادات دي محفوظة في التطبيق ومش بتتغير لما تقفله.</p>';
+          el.innerHTML=html;
+          el.querySelectorAll('[data-native]').forEach(function(inp){
+            inp.addEventListener('change',function(){
+              postNative({type:'nativeSetting',key:inp.dataset.native,value:inp.checked});});});
+          el.querySelectorAll('[data-native-time]').forEach(function(inp){
+            inp.addEventListener('change',function(){
+              postNative({type:'nativeSetting',key:'adhkarTime-'+inp.dataset.nativeTime,value:inp.value});});});
+          el.querySelectorAll('[data-native-select]').forEach(function(inp){
+            inp.addEventListener('change',function(){
+              postNative({type:'nativeSetting',key:'salawat',value:parseInt(inp.value,10)});});});
+          el.querySelectorAll('[data-native-btn]').forEach(function(btn){
+            btn.addEventListener('click',function(){
+              if(btn.dataset.nativeBtn==='location')window.__sakinaRequestLocation();
+              else postNative({type:btn.dataset.nativeBtn});});});
+        }
+        // Prayer nav icon same visual size as its neighbours.
+        var stl=document.createElement('style');
+        stl.textContent='#bottom-nav [data-nav="prayer"] svg,#bottom-nav [data-nav="proto-prayer"] svg{width:26px!important;height:26px!important}';
+        document.head.appendChild(stl);
+        postNative({type:'getNativeState'});
+
+                function send(){try{var a=document.getElementById('audio');if(!a)return;
         var src=a.currentSrc||a.src;if(!src)return;
         var m=navigator.mediaSession&&navigator.mediaSession.metadata;
         window.webkit.messageHandlers.sakinaNative.postMessage({
@@ -118,8 +211,19 @@ struct WebView: UIViewRepresentable {
         func userContentController(_ c: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
             guard let b = message.body as? [String: Any] else { return }
-            if (b["type"] as? String) == "requestLocation" {
+            switch b["type"] as? String {
+            case "requestLocation":
                 requestNativeLocation(); return
+            case "getNativeState":
+                pushNativeState(); return
+            case "testAdhan":
+                PrayerScheduler.testAdhan(); return
+            case "testSalawat":
+                PrayerScheduler.testSalawat(); return
+            case "nativeSetting":
+                applyNativeSetting(key: b["key"] as? String ?? "", value: b["value"])
+                return
+            default: break
             }
             guard let url = b["url"] as? String, !url.isEmpty else { return }
             let artwork = b["artwork"] as? String
@@ -191,6 +295,12 @@ struct WebView: UIViewRepresentable {
             // Adhan schedule + widgets now follow the user's real city.
             PrayerScheduler.scheduleAll()
             WidgetCenter.shared.reloadAllTimelines()
+            pushNativeState()
+            CLGeocoder().reverseGeocodeLocation(loc) { [weak self] places, _ in
+                guard let city = places?.first?.locality else { return }
+                SakinaLocation.save(latitude: lat, longitude: lng, city: city)
+                self?.pushNativeState()
+            }
             let acc = max(loc.horizontalAccuracy, 0)
             webView?.evaluateJavaScript(
                 "window.__sakinaLocationResult && " +
@@ -218,8 +328,64 @@ struct WebView: UIViewRepresentable {
                 "window.__sakinaLocationError(\(code), '\(escaped)')",
                 completionHandler: nil)
         }
+
+        /// Full persisted native state for the in-page controls card.
+        func pushNativeState() {
+            var state: [String: Any] = [
+                "adhanMaster": SakinaNotify.adhanMaster,
+                "adhan": Dictionary(uniqueKeysWithValues:
+                    SakinaNotify.prayers.map { ($0.0, SakinaNotify.rawAdhanOn($0.0)) }),
+                "adhkarMorning": SakinaNotify.adhkarOn("morning"),
+                "adhkarEvening": SakinaNotify.adhkarOn("evening"),
+                "adhkarMorningTime": timeString("morning"),
+                "adhkarEveningTime": timeString("evening"),
+                "salawat": SakinaNotify.salawatInterval,
+            ]
+            if let c = SakinaLocation.coordinate {
+                state["location"] = ["lat": c.latitude, "lng": c.longitude,
+                                     "city": SakinaLocation.city ?? ""]
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: state),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            webView?.evaluateJavaScript(
+                "window.__sakinaNativeState && window.__sakinaNativeState(\(json))",
+                completionHandler: nil)
+        }
+        private func timeString(_ kind: String) -> String {
+            let t = SakinaNotify.adhkarTime(kind)
+            return String(format: "%02d:%02d", t.hour, t.minute)
+        }
+        func applyNativeSetting(key: String, value: Any?) {
+            switch key {
+            case "adhanMaster":
+                SakinaNotify.adhanMaster = value as? Bool ?? true
+            case "adhkar-morning":
+                SakinaNotify.setAdhkar("morning", value as? Bool ?? true)
+            case "adhkar-evening":
+                SakinaNotify.setAdhkar("evening", value as? Bool ?? true)
+            case "adhkarTime-morning", "adhkarTime-evening":
+                let kind = key.hasSuffix("morning") ? "morning" : "evening"
+                let parts = (value as? String ?? "").split(separator: ":")
+                    .compactMap { Int($0) }
+                if parts.count == 2 {
+                    SakinaNotify.setAdhkarTime(kind, hour: parts[0], minute: parts[1])
+                }
+            case "salawat":
+                SakinaNotify.salawatInterval =
+                    (value as? NSNumber)?.intValue ?? 0
+            default:
+                if key.hasPrefix("adhan-") {
+                    SakinaNotify.setAdhan(String(key.dropFirst(6)),
+                                          value as? Bool ?? true)
+                }
+            }
+            PrayerScheduler.scheduleAll()
+            WidgetCenter.shared.reloadAllTimelines()
+            pushNativeState()
+        }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             pageLoaded = true
+            pushNativeState()
             if parent.pendingAction != nil { performWhenReady() }
         }
         /// Runs the widget action by pressing the site's own controls, so the
@@ -279,7 +445,7 @@ struct NotifySettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var master = SakinaNotify.adhanMaster
     @State private var adhan: [String: Bool] = Dictionary(
-        uniqueKeysWithValues: SakinaNotify.prayers.map { ($0.0, SakinaNotify.adhanOn($0.0)) })
+        uniqueKeysWithValues: SakinaNotify.prayers.map { ($0.0, SakinaNotify.rawAdhanOn($0.0)) })
     @State private var morning = SakinaNotify.adhkarOn("morning")
     @State private var evening = SakinaNotify.adhkarOn("evening")
     @State private var morningTime = NotifySettingsView.date("morning")
