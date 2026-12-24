@@ -29,7 +29,8 @@ enum SakinaShared {
             candidates.append(dir.appendingPathComponent("embedded.mobileprovision"))
         }
         for url in candidates {
-            guard let data = try? Data(contentsOf: url),
+            // Defensive: never scan an unexpectedly huge file at startup.
+            guard let data = try? Data(contentsOf: url), data.count < 2_000_000,
                   let text = String(data: data, encoding: .isoLatin1) else { continue }
             let matches = text.matches(of: /group\.[A-Za-z0-9._-]+/)
                 .map { String($0.output) }
@@ -45,15 +46,21 @@ enum SakinaShared {
     /// fall back to standard (backfilling the suite). Settings therefore
     /// survive app close/relaunch and a temporarily unreachable group;
     /// they only reset on uninstall, like every native app.
-    static let defaults: UserDefaults = SakinaDefaults(suiteName: appGroup)
+    static let defaults = SakinaDefaults(suiteName: appGroup)
 }
 
-final class SakinaDefaults: UserDefaults, @unchecked Sendable {
+/// Plain wrapper — deliberately NOT a UserDefaults subclass. Apple does
+/// not support subclassing UserDefaults; the previous subclass (added in
+/// 1.2) is the prime suspect for the immediate launch crash, because the
+/// first settings read happens during startup scheduling. This wrapper
+/// exposes the same small API over two real UserDefaults instances.
+final class SakinaDefaults: @unchecked Sendable {
     private let suite: UserDefaults?
     private let local: UserDefaults = .standard
     init(suiteName: String) {
+        // If the group is unreachable (signing/entitlement mismatch) the
+        // suite is nil and everything still works via local defaults.
         suite = UserDefaults(suiteName: suiteName)
-        super.init() // overrides below do all storage (suite + local)
         // One-time merge: whichever side still has a known key wins the
         // empty side, so pre-fix values are not lost.
         for key in SakinaDefaults.knownKeys {
@@ -71,7 +78,7 @@ final class SakinaDefaults: UserDefaults, @unchecked Sendable {
         "loc-lat", "loc-lng", "loc-city", "loc-updatedAt",
         "queue", "index", "position", "isPlaying", "duration",
         "updatedAt", "repeatOne"]
-    override func object(forKey defaultName: String) -> Any? {
+    func object(forKey defaultName: String) -> Any? {
         if let v = suite?.object(forKey: defaultName) { return v }
         if let v = local.object(forKey: defaultName) {
             suite?.set(v, forKey: defaultName) // backfill shared suite
@@ -79,30 +86,30 @@ final class SakinaDefaults: UserDefaults, @unchecked Sendable {
         }
         return nil
     }
-    override func set(_ value: Any?, forKey defaultName: String) {
+    func set(_ value: Any?, forKey defaultName: String) {
         suite?.set(value, forKey: defaultName)
         local.set(value, forKey: defaultName)
     }
-    override func removeObject(forKey defaultName: String) {
+    func removeObject(forKey defaultName: String) {
         suite?.removeObject(forKey: defaultName)
         local.removeObject(forKey: defaultName)
     }
-    override func bool(forKey defaultName: String) -> Bool {
+    func bool(forKey defaultName: String) -> Bool {
         object(forKey: defaultName) as? Bool ?? false
     }
-    override func integer(forKey defaultName: String) -> Int {
+    func integer(forKey defaultName: String) -> Int {
         (object(forKey: defaultName) as? NSNumber)?.intValue ?? 0
     }
-    override func double(forKey defaultName: String) -> Double {
+    func double(forKey defaultName: String) -> Double {
         (object(forKey: defaultName) as? NSNumber)?.doubleValue ?? 0
     }
-    override func data(forKey defaultName: String) -> Data? {
+    func data(forKey defaultName: String) -> Data? {
         object(forKey: defaultName) as? Data
     }
-    override func string(forKey defaultName: String) -> String? {
+    func string(forKey defaultName: String) -> String? {
         object(forKey: defaultName) as? String
     }
-    @discardableResult override func synchronize() -> Bool {
+    @discardableResult func synchronize() -> Bool {
         _ = suite?.synchronize(); return local.synchronize()
     }
 }
@@ -348,7 +355,7 @@ struct SakinaControlIntent: AudioPlaybackIntent {
 enum SakinaNotify {
     static let prayers = [("Fajr", "الفجر"), ("Dhuhr", "الظهر"), ("Asr", "العصر"),
                           ("Maghrib", "المغرب"), ("Isha", "العشاء")]
-    private static var d: UserDefaults { SakinaShared.defaults }
+    private static var d: SakinaDefaults { SakinaShared.defaults }
 
     static var adhanMaster: Bool {
         get { d.object(forKey: "adhanMaster") as? Bool ?? true }
@@ -370,10 +377,14 @@ enum SakinaNotify {
     static func adhkarTime(_ kind: String) -> (hour: Int, minute: Int) {
         let fallback = kind == "morning" ? (6, 0) : (17, 0)
         guard d.object(forKey: "adhkar-\(kind)-hour") != nil else { return fallback }
-        return (d.integer(forKey: "adhkar-\(kind)-hour"),
-                d.integer(forKey: "adhkar-\(kind)-minute"))
+        let h = d.integer(forKey: "adhkar-\(kind)-hour")
+        let m = d.integer(forKey: "adhkar-\(kind)-minute")
+        // Never hand an out-of-range time to a notification trigger.
+        guard (0...23).contains(h), (0...59).contains(m) else { return fallback }
+        return (h, m)
     }
     static func setAdhkarTime(_ kind: String, hour: Int, minute: Int) {
+        guard (0...23).contains(hour), (0...59).contains(minute) else { return }
         d.set(hour, forKey: "adhkar-\(kind)-hour")
         d.set(minute, forKey: "adhkar-\(kind)-minute")
         d.synchronize()
@@ -393,7 +404,30 @@ enum SakinaNotify {
 enum PrayerScheduler {
     static let method = 4 // Umm al-Qura (matches the web page)
 
+    // scheduleAll() is called from app launch, view appearance, settings
+    // changes and widget intents — sometimes several at once. Serialize
+    // and coalesce bursts so startup never does this work twice (or on
+    // the critical launch path: callers also defer it, see AppDelegate).
+    private static let gate = NSLock()
+    private static var inFlight = false
+    private static var rerunRequested = false
+
     static func scheduleAll() {
+        gate.lock()
+        if inFlight { rerunRequested = true; gate.unlock(); return }
+        inFlight = true
+        gate.unlock()
+        scheduleAllNow {
+            gate.lock()
+            let rerun = rerunRequested
+            rerunRequested = false
+            inFlight = false
+            gate.unlock()
+            if rerun { scheduleAll() }
+        }
+    }
+
+    private static func scheduleAllNow(done: @escaping () -> Void) {
         let center = UNUserNotificationCenter.current()
         center.getPendingNotificationRequests { pending in
             let ids = pending.map(\.identifier)
@@ -407,6 +441,7 @@ enum PrayerScheduler {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-")
                 })
+                done()
                 return
             }
             // Adhan: only replace a day's notifications AFTER its timings
@@ -440,6 +475,9 @@ enum PrayerScheduler {
                     }
                 }
             }
+            // Fetches finish async; releasing the gate here is fine —
+            // a rerun requested meanwhile simply reschedules cleanly.
+            done()
         }
     }
 
@@ -464,7 +502,9 @@ enum PrayerScheduler {
 
     static func scheduleSalawat(_ center: UNUserNotificationCenter) {
         let minutes = SakinaNotify.salawatInterval
-        guard minutes > 0 else { return }
+        // Only intervals the settings UI offers; a corrupted value must
+        // never reach a repeating time-interval trigger.
+        guard [15, 30, 45, 60, 90, 120, 180].contains(minutes) else { return }
         let content = UNMutableNotificationContent()
         content.title = "صلِّ على النبي ﷺ"
         content.body = "اللهم صلِّ وسلم وبارك على سيدنا محمد"
@@ -525,7 +565,9 @@ enum PrayerScheduler {
     static func makeDate(day: Date, time: String) -> Date? {
         let parts = time.split(separator: " ").first?.split(separator: ":")
             .compactMap { Int($0) } ?? []
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2,
+              (0...23).contains(parts[0]), (0...59).contains(parts[1])
+        else { return nil }
         var comps = Calendar.current.dateComponents([.year, .month, .day], from: day)
         comps.hour = parts[0]; comps.minute = parts[1]
         return Calendar.current.date(from: comps)
