@@ -86,6 +86,39 @@ enum SakinaState {
     }
 }
 
+/// Last native location fix (App Group), written only after the user
+/// grants When-In-Use permission in the app. Prayer scheduler + widgets
+/// use it so adhan/widget times follow the user's city instead of the
+/// Riyadh fallback. Coordinates never leave the device except to the
+/// prayer-times API (AlAdhan), same as the web page already does.
+enum SakinaLocation {
+    static var coordinate: (latitude: Double, longitude: Double)? {
+        let d = SakinaShared.defaults
+        guard d.object(forKey: "loc-lat") != nil,
+              d.object(forKey: "loc-lng") != nil else { return nil }
+        let lat = d.double(forKey: "loc-lat"), lng = d.double(forKey: "loc-lng")
+        guard (-90...90).contains(lat), (-180...180).contains(lng),
+              !(lat == 0 && lng == 0) else { return nil }
+        return (lat, lng)
+    }
+    static func save(latitude: Double, longitude: Double) {
+        let d = SakinaShared.defaults
+        d.set(latitude, forKey: "loc-lat")
+        d.set(longitude, forKey: "loc-lng")
+        d.set(Date().timeIntervalSince1970, forKey: "loc-updatedAt")
+    }
+    /// AlAdhan timings URL for a date: by coordinates when we have a fix,
+    /// otherwise the Riyadh/Umm al-Qura fallback.
+    static func timingsURL(date: Date, method: Int) -> URL? {
+        let f = DateFormatter(); f.dateFormat = "dd-MM-yyyy"
+        let day = f.string(from: date)
+        if let c = coordinate {
+            return URL(string: "https://api.aladhan.com/v1/timings/\(day)?latitude=\(c.latitude)&longitude=\(c.longitude)&method=\(method)")
+        }
+        return URL(string: "https://api.aladhan.com/v1/timingsByCity/\(day)?city=Riyadh&country=Saudi%20Arabia&method=\(method)")
+    }
+}
+
 /// Native audio engine used by widget intents (and lock-screen commands).
 /// The web UI remains the in-app player; the bridge keeps this state in sync
 /// so the widget can take over playback without opening the app.
@@ -269,7 +302,7 @@ enum SakinaNotify {
 /// plus daily morning/evening adhkar reminders at the chosen times.
 /// Lives in Shared so widget toggle intents can reschedule immediately.
 enum PrayerScheduler {
-    static let city = "Riyadh", country = "Saudi Arabia", method = 4 // Umm al-Qura
+    static let method = 4 // Umm al-Qura (matches the web page)
 
     static func scheduleAll() {
         let center = UNUserNotificationCenter.current()
@@ -368,9 +401,8 @@ enum PrayerScheduler {
     }
 
     static func fetchTimings(date: Date, completion: @escaping ([String: String]?) -> Void) {
-        let f = DateFormatter(); f.dateFormat = "dd-MM-yyyy"
-        let urlStr = "https://api.aladhan.com/v1/timingsByCity/\(f.string(from: date))?city=\(city)&country=\(country.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)&method=\(method)"
-        guard let url = URL(string: urlStr) else { completion(nil); return }
+        guard let url = SakinaLocation.timingsURL(date: date, method: method)
+        else { completion(nil); return }
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
