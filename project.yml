@@ -16,6 +16,9 @@ targets:
       path: Sakina/Info.plist
       properties:
         CFBundleDisplayName: سكينة
+        CFBundleURLTypes:
+          - CFBundleURLName: org.neocities.alsakina.sakina
+            CFBundleURLSchemes: [sakina]
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
