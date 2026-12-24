@@ -178,6 +178,26 @@ private struct SakinaBackground: View {
     }
 }
 
+/// iOS 17+ requires every widget view to adopt the containerBackground API,
+/// otherwise the system replaces the widget with a black
+/// "Please adopt containerBackground API" placeholder (seen on device for
+/// all six widgets). Home-screen families get Sakina's green/gold identity
+/// as the container background; lock-screen accessory families stay clear
+/// so the system tinting/blur shows through. The inner SakinaBackground
+/// ZStacks are kept so the existing layout and identity render unchanged.
+private extension View {
+    func sakinaContainerBackground(family: WidgetFamily) -> some View {
+        containerBackground(for: .widget) {
+            if family == .accessoryInline || family == .accessoryCircular
+                || family == .accessoryRectangular {
+                Color.clear
+            } else {
+                SakinaBackground()
+            }
+        }
+    }
+}
+
 private struct CountdownText: View {
     let entry: PrayerEntry
     var body: some View {
@@ -526,6 +546,7 @@ struct NextPrayerView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
         .widgetURL(URL(string: "sakina://prayer"))
     }
 }
@@ -564,6 +585,7 @@ struct AllTimesView: View {
             .padding(14)
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
         .widgetURL(URL(string: "sakina://prayer"))
     }
 }
@@ -606,6 +628,7 @@ struct ResumeView: View {
             .padding(14)
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
     }
 }
 
@@ -703,6 +726,7 @@ struct PrayerAdhanView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
         .widgetURL(URL(string: "sakina://adhan"))
     }
 }
@@ -796,6 +820,7 @@ struct MediaPlayerView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
         .overlay {
             if family == .accessoryInline || family == .accessoryCircular ||
                family == .accessoryRectangular {
@@ -901,6 +926,7 @@ struct CombinedView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
         .overlay {
             if family == .accessoryInline || family == .accessoryCircular ||
                family == .accessoryRectangular {
