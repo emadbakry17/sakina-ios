@@ -119,9 +119,11 @@ struct Provider: TimelineProvider {
             // midnight with tomorrow's real times, so a deferred
             // reload still shows the right day and Fajr.
             let now = Date()
-            let midnight = Calendar.current.date(
+            let calendar = PrayerContext.current?.calendar
+                ?? Calendar.current
+            let midnight = calendar.date(
                 byAdding: .day, value: 1,
-                to: Calendar.current.startOfDay(for: now))
+                to: calendar.startOfDay(for: now))
                 ?? now.addingTimeInterval(3600)
             let afterPrayer = (entries.first?.nextDate
                                ?? now.addingTimeInterval(3600))
@@ -140,25 +142,30 @@ struct Provider: TimelineProvider {
         var artworkFile: URL? = nil
         var artworkData: Data? = nil
 
-        // Today AND tomorrow, through the scheduler's own fetch: same
-        // app location (prayerCoordinate), method and school the app
-        // uses, same per-day cache as offline fallback, never invented
-        // sample times. Tomorrow is what makes the midnight entry and
-        // tomorrow's Fajr real instead of today + 24h.
+        // Today AND tomorrow, through the scheduler's own fetch on
+        // the one PrayerContext the app/notifications use (same
+        // place, zone, method, school, same shared cache), never
+        // invented sample times. No context = unavailable entry.
+        // Tomorrow is what makes the midnight entry and tomorrow's
+        // Fajr real instead of today + 24h.
         let now = Date()
-        let tomorrow = Calendar.current.date(
+        guard let context = PrayerContext.current else {
+            completion([]); return
+        }
+        let calendar = context.calendar
+        let tomorrow = calendar.date(
             byAdding: .day, value: 1,
-            to: Calendar.current.startOfDay(for: now)) ?? now
+            to: calendar.startOfDay(for: now)) ?? now
         func fetchDay(_ day: Date, into slot: @escaping ([PrayerTime]) -> Void) {
             group.enter()
-            PrayerScheduler.fetchTimings(date: day) { t in
+            PrayerScheduler.fetchTimings(date: day, context: context) { t in
                 defer { group.leave() }
                 guard let t else { return }
                 let mapped = prayerOrder.map { key, arabic -> PrayerTime in
                     let raw = String((t[key] ?? "").split(separator: " ").first ?? "")
                     return PrayerTime(key: key, name: arabic,
                                       time: SakinaNotify.fmt12(raw),
-                                      date: Self.date(on: day, hhmm: raw))
+                                      date: context.prayerTime(raw, day: day))
                 }
                 // A partial/garbled payload is a failure, not a schedule.
                 if mapped.allSatisfy({ $0.date != nil }) {
@@ -196,9 +203,11 @@ struct Provider: TimelineProvider {
         }
 
         group.notify(queue: .main) {
-            guard !todayTimes.isEmpty else { completion([]); return }
+            guard PrayerContext.current == context,
+                  !todayTimes.isEmpty else { completion([]); return }
             var entries = Self.entries(today: todayTimes,
-                                       tomorrow: tomorrowTimes, now: Date())
+                                       tomorrow: tomorrowTimes,
+                                       now: Date(), calendar: calendar)
             for i in entries.indices {
                 snapshot(into: &entries[i])
                 entries[i].artworkFileURL = artworkFile
@@ -275,15 +284,6 @@ struct Provider: TimelineProvider {
 
     // 12-hour display: SakinaNotify.fmt12 (Shared) is the one copy.
 
-    static func date(on day: Date, hhmm: String) -> Date? {
-        let p = hhmm.split(separator: ":").compactMap { Int($0) }
-        guard p.count >= 2, (0...23).contains(p[0]), (0...59).contains(p[1])
-        else { return nil }
-        var c = Calendar.current.dateComponents([.year, .month, .day], from: day)
-        c.hour = p[0]; c.minute = p[1]; c.second = 0
-        return Calendar.current.date(from: c)
-    }
-
     /// Entries for now, each remaining prayer today, midnight itself
     /// (tomorrow's list takes over), and tomorrow's prayers — so after
     /// Isha the next prayer is tomorrow's real Fajr, and at midnight
@@ -291,28 +291,26 @@ struct Provider: TimelineProvider {
     /// the reload. The last entry is tomorrow's Maghrib + 1s (next:
     /// Isha); nothing is invented for the day after.
     static func entries(today: [PrayerTime], tomorrow: [PrayerTime],
-                        now: Date) -> [PrayerEntry] {
-        let midnight = Calendar.current.date(
+                        now: Date, calendar: Calendar) -> [PrayerEntry] {
+        let midnight = calendar.date(
             byAdding: .day, value: 1,
-            to: Calendar.current.startOfDay(for: now)) ?? now
+            to: calendar.startOfDay(for: now)) ?? now
         let prayers = (today + tomorrow).filter { $0.key != "Sunrise" }
         func entry(at moment: Date) -> PrayerEntry {
-            // The list shown is the list of the day the moment is in.
-            let dayTimes = (moment >= midnight && !tomorrow.isEmpty)
-                ? tomorrow : today
+            // The list shown is the list of the day the moment is in
+            // (the context's civil day, not the device's).
+            let dayTimes = moment >= midnight
+                ? (tomorrow.isEmpty ? prayerOrder.map {
+                    PrayerTime(key: $0.0, name: $0.1, time: "—", date: nil)
+                } : tomorrow) : today
             if let next = prayers.first(where: { ($0.date ?? .distantPast) > moment }) {
                 return PrayerEntry(date: moment, nextName: next.name, nextTime: next.time,
                                    nextDate: next.date, times: dayTimes)
             }
-            // Only when tomorrow could not be fetched at all: keep the
-            // old approximation until the midnight reload retries.
-            let fajr = today.first { $0.key == "Fajr" }
-            return PrayerEntry(date: moment, nextName: fajr?.name ?? "الفجر",
-                               nextTime: fajr?.time ?? "",
-                               nextDate: fajr?.date.map {
-                                   Calendar.current.date(byAdding: .day, value: 1, to: $0)
-                                       ?? $0.addingTimeInterval(86400)
-                               },
+            // Nothing fetched beyond this point: unavailable, never
+            // an approximated Fajr.
+            return PrayerEntry(date: moment, nextName: "غير متاحة",
+                               nextTime: "—", nextDate: nil,
                                times: dayTimes)
         }
         var moments: [Date] = [now]
