@@ -10,93 +10,101 @@ import UIKit
 // AudioPlaybackIntents: iOS runs them in the app process in the background
 // WITHOUT opening the app UI (iOS 17+).
 enum SakinaShared {
-    // AltStore/SideStore rewrite app-group IDs with the signing team suffix,
-    // so read the actual granted group from the provisioning profile.
-    // CRITICAL: in the widget extension Bundle.main is the .appex, which has
-    // NO embedded.mobileprovision — the profile lives in the containing app
-    // bundle two levels up (…/Sakina.app/PlugIns/SakinaWidget.appex).
-    // Reading only Bundle.main made the widget fall back to the declared
-    // (rewritten-away) group, so it saw empty settings: adhan toggles lost
-    // and location back to the Riyadh default after every app close.
-    /// AltStore/SideStore rewrite the granted group to
-    /// group.<declared>.<TEAMID> and record it in ALTAppGroups in
-    /// Info.plist (app and appex). Probe every candidate and keep
-    /// the first whose container actually opens in THIS process;
-    /// picking the first string match chose a group the widget
-    /// could not open, splitting app and widget storage (1.2.5).
+    /// App Group resolution (1.2.7, exact spec): AltStore records the
+    /// granted group in ALTAppGroups and rewrites it with the signing
+    /// team suffix (base + "." + TEAMID). Candidates, ordered and
+    /// deduplicated: (1) this process's Bundle.main ALTAppGroups,
+    /// limited to exact base or base + "." + <10 uppercase
+    /// alphanumeric team ID>; (2) base; (3) base + "." + teamID when
+    /// the containing app's bundle ID exactly matches
+    /// org.neocities.alsakina.sakina.<10-character team ID>. In the
+    /// widget the containing .app is read from Bundle.main.bundleURL
+    /// deleting two components — never the last component of the
+    /// widget bundle ID (it ends in .widget). No team ID is
+    /// hard-coded. The first candidate whose containerURL returns a
+    /// URL AND UserDefaults(suiteName:) succeeds is the one shared
+    /// ID used by every shared reader/writer in both targets. If
+    /// none works there is explicitly no shared container and the
+    /// fallbacks stay separate. ALTAppGroups metadata alone is not
+    /// a grant; a resolver cannot open a missing entitlement.
+    static let appGroupBase = "group.org.neocities.alsakina.sakina"
+    private static func isTeamID(_ s: Substring) -> Bool {
+        s.count == 10 && s.allSatisfy {
+            $0.isASCII && ($0.isNumber || ($0.isLetter && $0.isUppercase))
+        }
+    }
+    static let altAppGroups: [String] =
+        Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups")
+            as? [String] ?? []
     static let appGroupCandidates: [String] = {
         var out: [String] = []
-        func add(_ g: String?) {
-            if let g, g.hasPrefix("group."), !out.contains(g) { out.append(g) }
-        }
-        var bundles: [Bundle] = [Bundle.main]
-        var dir = Bundle.main.bundleURL
-        for _ in 0..<4 {
-            dir = dir.deletingLastPathComponent()
-            if dir.pathExtension == "app", let b = Bundle(url: dir) {
-                bundles.append(b)
+        func add(_ g: String) { if !out.contains(g) { out.append(g) } }
+        for g in altAppGroups {
+            if g == appGroupBase { add(g); continue }
+            let prefix = appGroupBase + "."
+            if g.hasPrefix(prefix), isTeamID(g.dropFirst(prefix.count)) {
+                add(g)
             }
         }
-        for b in bundles {
-            if let groups = b.object(forInfoDictionaryKey: "ALTAppGroups")
-                as? [String] { groups.forEach(add) }
-            add(b.object(forInfoDictionaryKey: "ALTAppGroup") as? String)
-        }
-        var profiles: [URL] = []
-        for b in bundles {
-            if let u = b.url(forResource: "embedded",
-                             withExtension: "mobileprovision") {
-                profiles.append(u)
+        add(appGroupBase)
+        let appBundleID: String? = {
+            if Bundle.main.bundleURL.pathExtension == "appex" {
+                let appURL = Bundle.main.bundleURL
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                return Bundle(url: appURL)?.bundleIdentifier
             }
+            return Bundle.main.bundleIdentifier
+        }()
+        let appPrefix = "org.neocities.alsakina.sakina."
+        if let appBundleID, appBundleID.hasPrefix(appPrefix) {
+            let team = appBundleID.dropFirst(appPrefix.count)
+            if isTeamID(team) { add(appGroupBase + "." + team) }
         }
-        for url in profiles {
-            guard let data = try? Data(contentsOf: url), data.count < 2_000_000,
-                  let text = String(data: data, encoding: .isoLatin1)
-            else { continue }
-            text.matches(of: /group\.[A-Za-z0-9._-]+/)
-                .map { String($0.output) }
-                .filter { $0.contains("alsakina") }
-                .forEach(add)
-        }
-        add("group.org.neocities.alsakina.sakina")
         return out
     }()
-    static let appGroup: String =
-        appGroupCandidates.first {
-            FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: $0) != nil
-        } ?? appGroupCandidates.first
-        ?? "group.org.neocities.alsakina.sakina"
-    /// Diagnostics for pushNativeState / widget timeline: which
-    /// group this process resolved and whether it truly opens.
+    /// Per-candidate probe result for diagnostics: did the
+    /// container open and the suite succeed in THIS process?
+    static let appGroupProbe: [(id: String, opened: Bool)] =
+        appGroupCandidates.map { id in
+            (id, FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: id) != nil
+                && UserDefaults(suiteName: id) != nil)
+        }
+    /// The single validated shared group, or nil when no candidate
+    /// opened — explicitly no shared container in that case.
+    static let sharedAppGroup: String? =
+        appGroupProbe.first(where: { $0.opened })?.id
+    /// Kept for existing call sites: the validated group when one
+    /// opened, otherwise base (suite/container calls then fail
+    /// safely and the separate fallbacks carry the data).
+    static let appGroup: String = sharedAppGroup ?? appGroupBase
+    static var hasSharedContainer: Bool { sharedAppGroup != nil }
+    /// Fresh, process-specific diagnostics: native version/build,
+    /// bundle ID, ALTAppGroups, candidates checked and whether
+    /// each opened, and the resolved group (empty = none).
     static var groupDiagnostics: [String: Any] {
-        ["resolved": appGroup,
+        ["resolved": sharedAppGroup ?? "",
          "candidates": appGroupCandidates,
-         "containerOpen": FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroup) != nil,
-         "bundleID": Bundle.main.bundleIdentifier ?? ""]
+         "candidateOpened": Dictionary(uniqueKeysWithValues:
+            appGroupProbe.map { ($0.id, $0.opened) }),
+         "containerOpen": hasSharedContainer,
+         "bundleID": Bundle.main.bundleIdentifier ?? "",
+         "altAppGroups": altAppGroups,
+         "version": Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String ?? "",
+         "build": Bundle.main.object(
+            forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""]
     }
-    /// Dual-write store: every write lands in BOTH the App Group suite
-    /// (shared app↔widget) and this process's standard defaults, and reads
-    /// fall back to standard (backfilling the suite). Settings therefore
-    /// survive app close/relaunch and a temporarily unreachable group;
-    /// they only reset on uninstall, like every native app.
-    static let defaults = SakinaDefaults(suiteName: appGroup)
-    /// The prayer context is written to the real App Group suite
-    /// AND the dual-write defaults (1.2.6): with AltStore signing
-    /// the group may not open in the widget at all, and a context
-    /// only the app process can see left the widget with no times.
-    /// PrayerContext.current falls back shared -> dual ->
-    /// pasteboard sync -> saved loc-* -> Rafha default, so the
-    /// widget always has a context to fetch its own times with.
-    /// hasSharedContainer is diagnostics only now, not a gate.
-    static var hasSharedContainer: Bool { sharedPrayerDefaults != nil }
-    static let sharedPrayerDefaults: UserDefaults? = {
-        guard FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroup) != nil
-        else { return nil }
-        return UserDefaults(suiteName: appGroup)
-    }()
+    /// Dual-write store: every write lands in BOTH the validated
+    /// App Group suite (shared app↔widget, when one opened) and
+    /// this process's standard defaults, and reads fall back to
+    /// standard (backfilling the suite). With no shared container
+    /// the suite is nil and local defaults carry everything.
+    static let defaults = SakinaDefaults(suiteName: sharedAppGroup)
+    static let sharedPrayerDefaults: UserDefaults? =
+        sharedAppGroup.flatMap { UserDefaults(suiteName: $0) }
     /// Fixed POSIX/Gregorian formatter for machine dates (AlAdhan URL,
     /// cache keys, dateKey). Without it, a device set to a Hijri
     /// calendar or Arabic-Indic digits produces a different string
@@ -161,10 +169,11 @@ final class SakinaDefaults: @unchecked Sendable {
     /// a stale spot, never a lost setting.
     static let ephemeralKeys: Set<String> = ["queue", "index", "position",
         "isPlaying", "duration", "updatedAt", "repeatOne", "nativeActive"]
-    init(suiteName: String) {
-        // If the group is unreachable (signing/entitlement mismatch) the
-        // suite is nil and everything still works via local defaults.
-        suite = UserDefaults(suiteName: suiteName)
+    init(suiteName: String?) {
+        // No validated shared group (signing/entitlement mismatch):
+        // the suite is nil and everything still works via local
+        // defaults, explicitly separate from the other process.
+        suite = suiteName.flatMap { UserDefaults(suiteName: $0) }
         guard let suite else { return }
         let suiteMark = (suite.object(forKey: Self.updatedMarkerKey)
             as? NSNumber)?.doubleValue ?? 0
