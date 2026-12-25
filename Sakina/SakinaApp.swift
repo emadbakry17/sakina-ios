@@ -581,9 +581,7 @@ struct WebView: UIViewRepresentable {
           // them here showed two adhkar cards.
           var opts=[[0,'إيقاف'],[15,'كل ١٥ دقيقة'],[30,'كل ٣٠ دقيقة'],[45,'كل ٤٥ دقيقة'],
                     [60,'كل ساعة'],[90,'كل ساعة ونصف'],[120,'كل ساعتين'],[180,'كل ٣ ساعات']];
-          html+=row('الصلاة على النبي ﷺ','<select data-native-select="salawat">'+
-            opts.map(function(o){return '<option value="'+o[0]+'"'+
-              (st.salawat===o[0]?' selected':'')+'>'+o[1]+'</option>';}).join('')+'</select>');
+          // v235: salawat timing lives in the schedule card only.
           var voices=[[1,'الصوت الحالي'],[2,'صوت هادئ'],[3,'صوت دافئ'],[4,'صوت عميق']];
           html+=row('صوت الصلاة على النبي','<select data-native-select="salawatVoice">'+
             voices.map(function(o){return '<option value="'+o[0]+'"'+
@@ -599,6 +597,8 @@ struct WebView: UIViewRepresentable {
               new Date(st.salawatNext*1000).toLocaleTimeString('ar-EG',{hour:'numeric',minute:'2-digit',hour12:true})+'</p>':'')+
             ((st.notifyStatus==='denied'||st.notifyStatus==='soundOff')?'<p class="proto-small" style="color:#b3261e">إشعارات سكينة مقفولة من إعدادات الآيفون، فالأذان والصلاة على النبي مش هيوصلوا. فعّلها من الإعدادات ← الإشعارات ← Sakina.</p>':'')+
             (st.notifyStatus==='notDetermined'?'<p class="proto-small">فعّل الأذان أو أي تذكير، أو دوس «تجربة الأذان»، عشان الآيفون يطلب إذن الإشعارات.</p>':'');
+          if(el.dataset.sakinaHtml===html)return;
+          el.dataset.sakinaHtml=html;
           el.innerHTML=html;
           el.querySelectorAll('[data-native]').forEach(function(inp){
             inp.addEventListener('change',function(){
@@ -1308,6 +1308,7 @@ struct WebView: UIViewRepresentable {
 
         /// Full persisted native state for the in-page controls card.
         private var nativeStateGeneration = 0
+        private var lastNativeStateJSON = ""
         func pushNativeState() {
             nativeStateGeneration += 1
             let generation = nativeStateGeneration
@@ -1372,6 +1373,11 @@ struct WebView: UIViewRepresentable {
                     // A slower earlier push must not overwrite a newer one.
                     guard let self,
                           generation == self.nativeStateGeneration else { return }
+                    let json = (try? JSONSerialization.data(
+                        withJSONObject: enriched, options: [.sortedKeys]))
+                        .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    if json == self.lastNativeStateJSON { return }
+                    self.lastNativeStateJSON = json
                     self.callOfficialPage("__sakinaNativeState",
                                           value: enriched)
                 }
@@ -1455,6 +1461,7 @@ struct WebView: UIViewRepresentable {
                 return
             case "todayTasksReminders":
                 guard let on = BridgeInput.bool(value) else { return }
+                if SakinaNotify.todayTasksReminders == on { return }
                 if on, !SakinaNotify.todayTasksReminders {
                     needsAuthorization = true
                 }
@@ -2150,15 +2157,6 @@ struct NotifySettingsView: View {
                                                 }
                                         } else { saveCustom() }
                                     }
-                                Picker("كل", selection: $dhikr.intervalMinutes) {
-                                    ForEach(SakinaNotify.customDhikrChoices, id: \.self) { m in
-                                        Text(m < 60 ? "\(m) دقيقة"
-                                             : m == 60 ? "ساعة"
-                                             : m == 90 ? "ساعة ونصف"
-                                             : "\(m / 60) ساعات").tag(m)
-                                    }
-                                }
-                                .onChange(of: dhikr.intervalMinutes) { _, _ in saveCustom() }
                             }
                             HStack {
                                 Button("اسمع الذكر") {
