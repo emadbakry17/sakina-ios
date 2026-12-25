@@ -325,7 +325,7 @@ final class SakinaDefaults: @unchecked Sendable {
         // Pure read: no backfill write, no marker stamp. A key only
         // in local defaults is merged into the suite at next init's
         // reconciliation; until then the fallback below serves it.
-        if let v = suite?.object(forKey: defaultName) { return v }
+        if let suite { return suite.object(forKey: defaultName) }
         return local.object(forKey: defaultName)
     }
     func set(_ value: Any?, forKey defaultName: String) {
@@ -2265,14 +2265,12 @@ enum PrayerScheduler {
                 withIdentifiers: ["adhkar-morning", "adhkar-evening"])
             scheduleAdhkar(center)
             let sched = SakinaNotify.adhkarSchedule
-            if sched.adhkar.enabled {
-                center.removePendingNotificationRequests(
-                    withIdentifiers: ids.filter {
-                        $0.hasPrefix("custom-dhikr-")
-                            && !$0.hasPrefix("custom-dhikr-sched-") })
-            } else {
-                scheduleCustomAdhkar(center, pending: pending)
-            }
+            // v235: schedule is the only timing reference; per-dhikr
+            // interval requests are always removed, never re-armed.
+            center.removePendingNotificationRequests(
+                withIdentifiers: ids.filter {
+                    $0.hasPrefix("custom-dhikr-")
+                        && !$0.hasPrefix("custom-dhikr-sched-") })
             center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                 $0.hasPrefix("task-")
             })
@@ -2288,15 +2286,15 @@ enum PrayerScheduler {
             // replacing it meant the interval never elapsed. Keep the
             // existing request untouched when it already matches the
             // chosen interval; only replace on an actual change/off.
+            center.removePendingNotificationRequests(
+                withIdentifiers: ids.filter {
+                    $0.hasPrefix("salawat-sched-")
+                        || $0.hasPrefix("custom-dhikr-sched-") })
             if sched.anyEnabled {
-                center.removePendingNotificationRequests(
-                    withIdentifiers: ids.filter {
-                        $0.hasPrefix("salawat-sched-")
-                            || $0.hasPrefix("custom-dhikr-sched-") })
                 scheduleAdhkarSalawat(center)
             }
-            let wanted = sched.salawat.enabled
-                ? 0 : SakinaNotify.salawatInterval
+            // v235: no salawat interval fallback either.
+            let wanted = 0
             let existing = pending.first { $0.identifier == "salawat-reminder" }
             let existingInterval = (existing?.trigger
                 as? UNTimeIntervalNotificationTrigger)?.timeInterval
