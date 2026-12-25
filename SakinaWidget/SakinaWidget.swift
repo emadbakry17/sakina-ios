@@ -231,8 +231,11 @@ struct Provider: TimelineProvider {
         return "widget-artwork-\(String(hash, radix: 16)).jpg"
     }
     static func artworkContainer() -> URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: SakinaShared.appGroup)
+        // Same validated shared group as every other reader/writer;
+        // no shared container means no artwork file, never a guess.
+        guard let group = SakinaShared.sharedAppGroup else { return nil }
+        return FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: group)
     }
     static func cachedArtworkFile(for art: String) -> URL? {
         guard let dir = artworkContainer() else { return nil }
