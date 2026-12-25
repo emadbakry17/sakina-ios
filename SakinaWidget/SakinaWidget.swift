@@ -2,10 +2,14 @@ import WidgetKit
 import AppIntents
 import SwiftUI
 import UIKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // Sakina widgets restyled like Anghami/Quranify players — cover art,
 // clean circular transport, live progress — in Sakina's identity
-// (deep green + gold on cream), Arabic RTL throughout.
+// (Sakina black-and-white theme: black dominant with a gradient,
+// white text), Arabic RTL throughout. Theme colours only — artwork
+// (logo / reciter photos / flags) is never filtered and stays coloured.
 
 // MARK: - Data
 
@@ -26,6 +30,15 @@ struct PrayerEntry: TimelineEntry {
     // Playback snapshot (from the shared App Group state)
     var trackTitle: String = "استكمال آخر تلاوة"
     var reciter: String = "سكينة"
+    /// Downsampled (~300px) cover as a file in the App Group
+    /// container, shared by reference across all timeline entries —
+    /// never the original Data duplicated into every entry, which
+    /// could blow the widget extension's ~30MB memory limit when
+    /// UIImage decoded it at full resolution (audit C4).
+    /// artworkData is only the fallback when the App Group container
+    /// is unreachable (AltStore signing), and even then it holds
+    /// only the small downsampled JPEG, not the original.
+    var artworkFileURL: URL? = nil
     var artworkData: Data? = nil
     var position: Double = 0
     var duration: Double = 0
@@ -49,12 +62,8 @@ private func snapshot(into entry: inout PrayerEntry) {
     }
     entry.isPlaying = SakinaState.isPlaying
     entry.repeatOne = SakinaState.repeatOne
-    entry.duration = SakinaState.duration
-    var pos = SakinaState.position
-    if entry.isPlaying, SakinaState.updatedAt > 0 {
-        pos += max(0, Date().timeIntervalSince1970 - SakinaState.updatedAt)
-    }
-    entry.position = entry.duration > 0 ? min(pos, entry.duration) : pos
+    entry.duration = SakinaState.cleanSeconds(SakinaState.duration)
+    entry.position = SakinaState.livePosition
     entry.adhanOn = Dictionary(uniqueKeysWithValues:
         SakinaNotify.prayers.map { ($0.0, SakinaNotify.adhanOn($0.0)) })
     entry.adhkarMorning = SakinaNotify.adhkarOn("morning")
@@ -128,7 +137,8 @@ struct Provider: TimelineProvider {
         let lock = NSLock()
         var todayTimes: [PrayerTime] = []
         var tomorrowTimes: [PrayerTime] = []
-        var artwork: Data? = nil
+        var artworkFile: URL? = nil
+        var artworkData: Data? = nil
 
         // Today AND tomorrow, through the scheduler's own fetch: same
         // app location (prayerCoordinate), method and school the app
@@ -159,17 +169,30 @@ struct Provider: TimelineProvider {
         fetchDay(now) { todayTimes = $0 }
         fetchDay(tomorrow) { tomorrowTimes = $0 }
 
-        if let art = SakinaState.current?.artwork, let artURL = URL(string: art) {
-            group.enter()
-            var artRequest = URLRequest(url: artURL)
-            artRequest.timeoutInterval = 15
-            URLSession.shared.dataTask(with: artRequest) { data, response, _ in
-                if (response as? HTTPURLResponse)?.statusCode == 200,
-                   let data, data.count < 2_000_000 {
-                    artwork = data
-                }
-                group.leave()
-            }.resume()
+        if let art = SakinaState.current?.artwork, art.count <= 2048,
+           let artURL = URL(string: art), artURL.scheme == "https" {
+            if let cached = Self.cachedArtworkFile(for: art) {
+                // Same cover as last timeline: no network, no decode.
+                artworkFile = cached
+            } else {
+                group.enter()
+                var artRequest = URLRequest(url: artURL)
+                artRequest.timeoutInterval = 15
+                URLSession.shared.dataTask(with: artRequest) { data, response, _ in
+                    defer { group.leave() }
+                    guard (response as? HTTPURLResponse)?.statusCode == 200,
+                          let data, data.count < 2_000_000,
+                          let small = Self.downsampledJPEG(data)
+                    else { return }
+                    lock.lock()
+                    if let file = Self.storeArtwork(small, for: art) {
+                        artworkFile = file
+                    } else {
+                        artworkData = small
+                    }
+                    lock.unlock()
+                }.resume()
+            }
         }
 
         group.notify(queue: .main) {
@@ -178,10 +201,76 @@ struct Provider: TimelineProvider {
                                        tomorrow: tomorrowTimes, now: Date())
             for i in entries.indices {
                 snapshot(into: &entries[i])
-                entries[i].artworkData = artwork
+                entries[i].artworkFileURL = artworkFile
+                entries[i].artworkData = artworkData
             }
             completion(entries)
         }
+    }
+
+    // MARK: Cover art (downsampled, file-referenced)
+
+    /// Deterministic file name per artwork URL (FNV-1a), so a repeat
+    /// timeline reuses the stored cover instead of refetching.
+    static func artworkFileName(for art: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in art.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return "widget-artwork-\(String(hash, radix: 16)).jpg"
+    }
+    static func artworkContainer() -> URL? {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: SakinaShared.appGroup)
+    }
+    static func cachedArtworkFile(for art: String) -> URL? {
+        guard let dir = artworkContainer() else { return nil }
+        let file = dir.appendingPathComponent(artworkFileName(for: art))
+        return FileManager.default.fileExists(atPath: file.path)
+            ? file : nil
+    }
+    /// Write the downsampled cover into the App Group and prune
+    /// covers from earlier tracks, so the container holds one file.
+    static func storeArtwork(_ jpeg: Data, for art: String) -> URL? {
+        guard let dir = artworkContainer() else { return nil }
+        let file = dir.appendingPathComponent(artworkFileName(for: art))
+        do {
+            try jpeg.write(to: file, options: [.atomic])
+        } catch { return nil }
+        if let names = try? FileManager.default
+            .contentsOfDirectory(atPath: dir.path) {
+            for name in names where name.hasPrefix("widget-artwork-")
+                && name != file.lastPathComponent {
+                try? FileManager.default.removeItem(
+                    at: dir.appendingPathComponent(name))
+            }
+        }
+        return file
+    }
+    /// Thumbnail-decode at ~300px via ImageIO: the full-resolution
+    /// image is never materialized in the extension, whatever the
+    /// source dimensions. Returns a small JPEG.
+    static func downsampledJPEG(_ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 300,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let thumb = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+                out, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(dest, thumb, [
+            kCGImageDestinationLossyCompressionQuality: 0.8,
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     // 12-hour display: SakinaNotify.fmt12 (Shared) is the one copy.
@@ -241,19 +330,23 @@ struct Provider: TimelineProvider {
 
 // MARK: - Sakina identity
 
-private let green = Color(red: 0.04, green: 0.35, blue: 0.25)
-private let greenDeep = Color(red: 0.01, green: 0.16, blue: 0.12)
-private let gold = Color(red: 0.83, green: 0.65, blue: 0.30)
-private let cream = Color(red: 0.98, green: 0.96, blue: 0.90)
+// Sakina black-and-white theme (owner's pick for the cable update so the
+// change is visible): black dominant with a charcoal gradient, white text.
+// These are theme colours only, not a filter — artwork images below are
+// rendered untouched and stay coloured.
+private let themeCharcoal = Color(white: 0.14)
+private let themeBlack = Color.black
+private let themeAccent = Color.white
+private let themeText = Color.white
 
 private struct SakinaBackground: View {
     var body: some View {
         ZStack {
-            LinearGradient(colors: [green, greenDeep],
+            LinearGradient(colors: [themeCharcoal, themeBlack],
                            startPoint: .topTrailing, endPoint: .bottomLeading)
-            Circle().fill(gold.opacity(0.16)).frame(width: 180, height: 180)
+            Circle().fill(themeAccent.opacity(0.16)).frame(width: 180, height: 180)
                 .blur(radius: 42).offset(x: -90, y: -80)
-            Circle().fill(cream.opacity(0.07)).frame(width: 150, height: 150)
+            Circle().fill(themeText.opacity(0.07)).frame(width: 150, height: 150)
                 .blur(radius: 36).offset(x: 110, y: 90)
         }
     }
@@ -262,7 +355,7 @@ private struct SakinaBackground: View {
 /// iOS 17+ requires every widget view to adopt the containerBackground API,
 /// otherwise the system replaces the widget with a black
 /// "Please adopt containerBackground API" placeholder (seen on device for
-/// all six widgets). Home-screen families get Sakina's green/gold identity
+/// all seven widgets). Home-screen families get Sakina's black-and-white identity
 /// as the container background; lock-screen accessory families stay clear
 /// so the system tinting/blur shows through. The inner SakinaBackground
 /// ZStacks are kept so the existing layout and identity render unchanged.
@@ -293,8 +386,8 @@ private struct CountdownText: View {
 private struct BrandMark: View {
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: "moon.stars.fill").font(.caption2).foregroundColor(gold)
-            Text("سكينة").font(.caption).bold().foregroundColor(cream.opacity(0.9))
+            Image(systemName: "moon.stars.fill").font(.caption2).foregroundColor(themeAccent)
+            Text("سكينة").font(.caption).bold().foregroundColor(themeText.opacity(0.9))
         }
     }
 }
@@ -306,20 +399,25 @@ private struct CoverArt: View {
     var size: CGFloat = 72
     var body: some View {
         Group {
-            if let data = entry.artworkData, let img = UIImage(data: data) {
+            if let file = entry.artworkFileURL,
+               let img = UIImage(contentsOfFile: file.path) {
+                // ~300px file: decode is small and bounded.
+                Image(uiImage: img).resizable().scaledToFill()
+            } else if let data = entry.artworkData,
+                      let img = UIImage(data: data) {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
                 // Generated Sakina cover when no artwork is known yet.
                 ZStack {
-                    LinearGradient(colors: [gold, green, greenDeep],
+                    LinearGradient(colors: [themeCharcoal, themeBlack],
                                    startPoint: .topTrailing, endPoint: .bottomLeading)
                     VStack(spacing: 2) {
                         Image(systemName: "moon.stars.fill")
-                            .font(.system(size: size * 0.34)).foregroundColor(cream)
+                            .font(.system(size: size * 0.34)).foregroundColor(themeText)
                         if size >= 64 {
                             Text("سكينة")
                                 .font(.system(size: size * 0.2, weight: .bold, design: .serif))
-                                .foregroundColor(cream)
+                                .foregroundColor(themeText)
                         }
                     }
                 }
@@ -328,7 +426,7 @@ private struct CoverArt: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
-            .stroke(cream.opacity(0.18), lineWidth: 1))
+            .stroke(themeText.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
     }
 }
@@ -340,14 +438,15 @@ private struct TrackMeta: View {
         VStack(alignment: .leading, spacing: 1) {
             Text(entry.trackTitle).font(titleSize).bold().foregroundColor(.white)
                 .lineLimit(1).minimumScaleFactor(0.8)
-            Text(entry.reciter).font(.caption).foregroundColor(gold)
+            Text(entry.reciter).font(.caption).foregroundColor(themeAccent)
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
     }
 }
 
 private func clock(_ seconds: Double) -> String {
-    let s = max(0, Int(seconds))
+    // Int(NaN) / Int(infinity) crashes: sanitize before converting.
+    let s = Int(SakinaState.cleanSeconds(seconds))
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
                      : String(format: "%d:%02d", s / 60, s % 60)
 }
@@ -362,20 +461,20 @@ private struct ProgressBlock: View {
                 let start = entry.date.addingTimeInterval(-entry.position)
                 let end = start.addingTimeInterval(entry.duration)
                 ProgressView(timerInterval: start...end, countsDown: false)
-                    .progressViewStyle(.linear).tint(gold)
+                    .progressViewStyle(.linear).tint(themeAccent)
                 if showTimes {
                     HStack {
                         Text(start, style: .timer)
                         Spacer()
                         Text(timerInterval: entry.date...end, countsDown: true)
                     }
-                    .font(.caption2).monospacedDigit().foregroundColor(cream.opacity(0.75))
+                    .font(.caption2).monospacedDigit().foregroundColor(themeText.opacity(0.75))
                 }
             } else {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(cream.opacity(0.22))
-                        Capsule().fill(gold)
+                        Capsule().fill(themeText.opacity(0.22))
+                        Capsule().fill(themeAccent)
                             .frame(width: geo.size.width * fraction)
                     }
                 }
@@ -386,13 +485,15 @@ private struct ProgressBlock: View {
                         Spacer()
                         Text(clock(entry.duration))
                     }
-                    .font(.caption2).monospacedDigit().foregroundColor(cream.opacity(0.75))
+                    .font(.caption2).monospacedDigit().foregroundColor(themeText.opacity(0.75))
                 }
             }
         }
     }
     private var fraction: CGFloat {
-        entry.duration > 0 ? CGFloat(min(1, entry.position / entry.duration)) : 0
+        guard entry.duration.isFinite, entry.duration > 0,
+              entry.position.isFinite else { return 0 }
+        return CGFloat(min(1, max(0, entry.position / entry.duration)))
     }
 }
 
@@ -406,9 +507,9 @@ private struct TransportButton: View {
         Button(intent: SakinaControlIntent(action: action)) {
             Image(systemName: systemImage)
                 .font(.system(size: diameter * (prominent ? 0.42 : 0.4), weight: .semibold))
-                .foregroundColor(prominent ? greenDeep : (active ? gold : cream))
+                .foregroundColor(prominent ? themeBlack : (active ? themeAccent : themeText))
                 .frame(width: diameter, height: diameter)
-                .background(prominent ? cream : cream.opacity(0.13))
+                .background(prominent ? themeText : themeText.opacity(0.13))
                 .clipShape(Circle())
                 .shadow(color: .black.opacity(prominent ? 0.3 : 0.12),
                         radius: prominent ? 7 : 3, y: 3)
@@ -483,7 +584,7 @@ private struct NextPrayerHeader: View {
                     Text("متبقي")
                     CountdownText(entry: entry)
                 }
-                .font(.caption).foregroundColor(gold)
+                .font(.caption).foregroundColor(themeAccent)
             }
             Spacer()
             BrandMark()
@@ -509,7 +610,7 @@ private struct TimesList: View {
                                   ? "bell.fill" : "bell.slash.fill")
                                 .font(.caption)
                                 .foregroundColor((entry.adhanOn[row.key] ?? true)
-                                                 ? gold : cream.opacity(0.35))
+                                                 ? themeAccent : themeText.opacity(0.35))
                                 .frame(width: 26, height: 22)
                         }
                         .buttonStyle(.plain)
@@ -517,9 +618,9 @@ private struct TimesList: View {
                 }
                 .font(compact ? .caption : .callout)
                 .fontWeight(isNext ? .bold : .regular)
-                .foregroundColor(isNext ? gold : cream)
+                .foregroundColor(isNext ? themeAccent : themeText)
                 .padding(.horizontal, 8).padding(.vertical, compact ? 2 : 3)
-                .background(isNext ? cream.opacity(0.13) : Color.clear)
+                .background(isNext ? themeText.opacity(0.13) : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 9))
             }
         }
@@ -554,9 +655,9 @@ private struct ReminderChips: View {
                          : "الصلاة على النبي ﷺ")
                         .font(.caption2).bold().lineLimit(1)
                 }
-                .foregroundColor(entry.salawatInterval > 0 ? greenDeep : cream)
+                .foregroundColor(entry.salawatInterval > 0 ? themeBlack : themeText)
                 .padding(.horizontal, 9).padding(.vertical, 6)
-                .background(entry.salawatInterval > 0 ? gold : cream.opacity(0.13))
+                .background(entry.salawatInterval > 0 ? themeAccent : themeText.opacity(0.13))
                 .clipShape(Capsule())
             }
         }
@@ -568,9 +669,9 @@ private struct ReminderChips: View {
                 Image(systemName: icon).font(.caption2)
                 Text(label).font(.caption2).bold().lineLimit(1)
             }
-            .foregroundColor(on ? greenDeep : cream.opacity(0.6))
+            .foregroundColor(on ? themeBlack : themeText.opacity(0.6))
             .padding(.horizontal, 9).padding(.vertical, 6)
-            .background(on ? cream : cream.opacity(0.13))
+            .background(on ? themeText : themeText.opacity(0.13))
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -607,19 +708,19 @@ struct NextPrayerView: View {
                         BrandMark()
                         Spacer()
                         Text("الصلاة القادمة").font(.caption)
-                            .foregroundColor(cream.opacity(0.8))
+                            .foregroundColor(themeText.opacity(0.8))
                         Text(entry.nextName)
                             .font(.system(size: 34, weight: .bold, design: .serif))
                             .foregroundColor(.white)
                         HStack(spacing: 6) {
                             Text(entry.nextTime).font(.title3).bold()
-                                .foregroundColor(gold).monospacedDigit()
+                                .foregroundColor(themeAccent).monospacedDigit()
                             HStack(spacing: 3) {
                                 Text("متبقي"); CountdownText(entry: entry)
                             }
-                            .font(.caption2).bold().foregroundColor(greenDeep)
+                            .font(.caption2).bold().foregroundColor(themeBlack)
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(gold).clipShape(Capsule())
+                            .background(themeAccent).clipShape(Capsule())
                         }
                     }
                     .padding(14)
@@ -755,7 +856,7 @@ struct PrayerAdhanView: View {
                     SakinaBackground()
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Image(systemName: "bell.fill").foregroundColor(gold)
+                            Image(systemName: "bell.fill").foregroundColor(themeAccent)
                             Spacer(); BrandMark()
                         }
                         Spacer()
@@ -763,9 +864,9 @@ struct PrayerAdhanView: View {
                             .font(.system(size: 34, weight: .bold, design: .serif))
                             .foregroundColor(.white)
                         Text(entry.nextTime).font(.title3).bold()
-                            .foregroundColor(gold).monospacedDigit()
+                            .foregroundColor(themeAccent).monospacedDigit()
                         HStack(spacing: 3) { Text("متبقي"); CountdownText(entry: entry) }
-                            .font(.caption).foregroundColor(cream)
+                            .font(.caption).foregroundColor(themeText)
                     }
                     .padding(14)
                 }
@@ -796,9 +897,9 @@ struct PrayerAdhanView: View {
                                     .minimumScaleFactor(0.8)
                                 Spacer()
                             }
-                            .foregroundColor(greenDeep)
+                            .foregroundColor(themeBlack)
                             .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(cream)
+                            .background(themeText)
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                         }
                     }
@@ -887,7 +988,7 @@ struct MediaPlayerView: View {
                     VStack(spacing: 11) {
                         HStack {
                             BrandMark(); Spacer()
-                            Image(systemName: "waveform").foregroundColor(gold)
+                            Image(systemName: "waveform").foregroundColor(themeAccent)
                         }
                         CoverArt(entry: entry, size: 132)
                         TrackMeta(entry: entry, titleSize: .title3)
@@ -961,7 +1062,7 @@ struct CombinedView: View {
                                     .font(.headline).foregroundColor(.white).lineLimit(1)
                                 HStack(spacing: 3) {
                                     Text("متبقي"); CountdownText(entry: entry)
-                                }.font(.caption2).foregroundColor(gold)
+                                }.font(.caption2).foregroundColor(themeAccent)
                             }
                         }
                         TrackMeta(entry: entry, titleSize: .subheadline)
@@ -1110,12 +1211,12 @@ private struct TaskCheckButton: View {
     private var fullLabel: String { SakinaTodayTasks.labels[key] ?? key }
     private var checkIcon: some View {
         Image(systemName: done ? "checkmark.circle.fill" : "circle")
-            .foregroundColor(done ? gold : cream.opacity(0.55))
+            .foregroundColor(done ? themeAccent : themeText.opacity(0.55))
     }
     private var salawatCount: some View {
         Text("\(min(entry.salawat, 100))/100")
             .font(.system(size: 9, weight: .semibold)).monospacedDigit()
-            .foregroundColor(gold).lineLimit(1)
+            .foregroundColor(themeAccent).lineLimit(1)
     }
     var body: some View {
         // NOTE: the toggle intent (Shared) flips the state, calls
@@ -1158,7 +1259,7 @@ private struct TaskCheckButton: View {
                             if key == "salawat" {
                                 Text("\(min(entry.salawat, 100)) / 100")
                                     .font(.caption2).monospacedDigit()
-                                    .foregroundColor(gold)
+                                    .foregroundColor(themeAccent)
                             }
                         }
                         Spacer(minLength: 0)
@@ -1178,8 +1279,8 @@ private struct TaskCheckButton: View {
                     .padding(.horizontal, 7).padding(.vertical, 6)
                 }
             }
-            .foregroundColor(done ? cream.opacity(0.55) : cream)
-            .background(done ? cream.opacity(0.08) : cream.opacity(0.14))
+            .foregroundColor(done ? themeText.opacity(0.55) : themeText)
+            .background(done ? themeText.opacity(0.08) : themeText.opacity(0.14))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -1196,7 +1297,7 @@ struct TodayTasksView: View {
                 Text("مهام اليوم").font(.headline).foregroundColor(.white)
                     .lineLimit(1).minimumScaleFactor(0.85)
                 Text("\(entry.doneCount) من ١٠\(entry.doneCount == 10 ? " · أحسنت" : "")")
-                    .font(.caption).foregroundColor(gold)
+                    .font(.caption).foregroundColor(themeAccent)
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
             Spacer(minLength: 4)
@@ -1210,7 +1311,7 @@ struct TodayTasksView: View {
             Text("مهام اليوم")
                 .font(.system(size: 15, weight: .bold)).foregroundColor(.white)
             Text("\(entry.doneCount) من ١٠\(entry.doneCount == 10 ? " · أحسنت" : "")")
-                .font(.system(size: 12, weight: .semibold)).foregroundColor(gold)
+                .font(.system(size: 12, weight: .semibold)).foregroundColor(themeAccent)
             Spacer(minLength: 4)
             BrandMark()
         }
@@ -1219,8 +1320,8 @@ struct TodayTasksView: View {
     private var progress: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(cream.opacity(0.22))
-                Capsule().fill(gold)
+                Capsule().fill(themeText.opacity(0.22))
+                Capsule().fill(themeAccent)
                     .frame(width: geo.size.width * CGFloat(entry.doneCount) / 10)
             }
         }
@@ -1261,7 +1362,7 @@ struct TodayTasksView: View {
                         }
                         if entry.doneCount == 10 {
                             Text("أحسنت، خلصت مهام اليوم ✓")
-                                .font(.caption).bold().foregroundColor(gold)
+                                .font(.caption).bold().foregroundColor(themeAccent)
                                 .lineLimit(1).minimumScaleFactor(0.85)
                         }
                         Spacer(minLength: 0)
