@@ -35,12 +35,14 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, fetch]
+        BGTaskSchedulerPermittedIdentifiers:
+          - org.neocities.alsakina.sakina.refresh
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
         MARKETING_VERSION: "1.2.3"
-        CURRENT_PROJECT_VERSION: "6"
+        CURRENT_PROJECT_VERSION: "7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
   SakinaWidget:
@@ -65,5 +67,5 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
         MARKETING_VERSION: "1.2.3"
-        CURRENT_PROJECT_VERSION: "6"
+        CURRENT_PROJECT_VERSION: "7"
         TARGETED_DEVICE_FAMILY: "1"
