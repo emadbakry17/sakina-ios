@@ -4,6 +4,7 @@ import AppIntents
 import MediaPlayer
 import WidgetKit
 import UserNotifications
+import UIKit
 
 // Shared between app + widget extension. Widget media buttons are
 // AudioPlaybackIntents: iOS runs them in the app process in the background
@@ -60,6 +61,33 @@ enum SakinaShared {
     }
 }
 
+/// Widget kind identifiers, exactly as declared in SakinaWidget.swift.
+/// Reloads are targeted by what actually changed instead of
+/// reloadAllTimelines() everywhere, which burned the widget refresh
+/// budget on unrelated widgets (audit 2026-12-25, high 21).
+enum SakinaWidgetKinds {
+    static let nextPrayer = "SakinaNextPrayerWidget"
+    static let allTimes = "SakinaAllTimesWidget"
+    static let resume = "SakinaResumeWidget"
+    static let prayerAdhan = "SakinaPrayerAdhanWidget"
+    static let mediaPlayer = "SakinaMediaPlayerWidget"
+    static let combined = "SakinaCombinedWidget"
+    static let todayTasks = "SakinaTodayTasksWidget"
+    /// Widgets showing the player (track / position / playing state).
+    static let player = [resume, mediaPlayer, combined]
+    /// Widgets showing prayer times / adhan / adhkar settings.
+    static let prayer = [nextPrayer, allTimes, resume, prayerAdhan,
+                         mediaPlayer, combined]
+    static func reload(_ kinds: [String]) {
+        for kind in kinds {
+            WidgetCenter.shared.reloadTimelines(ofKind: kind)
+        }
+    }
+    static func reloadPlayer() { reload(player) }
+    static func reloadPrayer() { reload(prayer) }
+    static func reloadTasks() { reload([todayTasks]) }
+}
+
 /// Plain wrapper — deliberately NOT a UserDefaults subclass. Apple does
 /// not support subclassing UserDefaults; the previous subclass (added in
 /// 1.2) is the prime suspect for the immediate launch crash, because the
@@ -68,14 +96,22 @@ enum SakinaShared {
 final class SakinaDefaults: @unchecked Sendable {
     private let suite: UserDefaults?
     private let local: UserDefaults = .standard
-    /// Marker keys for App Group reconciliation. Every write stamps
-    /// `updatedMarkerKey` (ms since epoch) on each side it can reach,
-    /// so a later launch can tell which side is newer instead of
-    /// blindly trusting the suite: if the group was unreachable during
-    /// a write, that write landed only locally with a newer marker,
-    /// and the stale suite value must not win on the next launch.
+    /// Marker keys for App Group reconciliation. Every settings write
+    /// stamps `updatedMarkerKey` (ms since epoch) on each side it can
+    /// reach, plus a per-key stamp in `keyMarkerKey`, so a later launch
+    /// can tell which side is newer *for that key* instead of one
+    /// global marker letting a stale side resurrect a deleted value
+    /// or overwrite a newer one (audit 2026-12-25, high 22).
     static let updatedMarkerKey = "sakina-store-updatedAt"
+    static let keyMarkerKey = "sakina-store-keyUpdatedAt"
     static let migrationDoneKey = "sakina-group-migration-v2"
+    /// Playback state is ephemeral and rewritten while playing: it
+    /// never stamps markers (that was several extra dual writes per
+    /// position tick). If the group was unreachable for a playback
+    /// write, reconciliation may keep the suite's older resume spot —
+    /// a stale spot, never a lost setting.
+    static let ephemeralKeys: Set<String> = ["queue", "index", "position",
+        "isPlaying", "duration", "updatedAt", "repeatOne", "nativeActive"]
     init(suiteName: String) {
         // If the group is unreachable (signing/entitlement mismatch) the
         // suite is nil and everything still works via local defaults.
@@ -85,12 +121,17 @@ final class SakinaDefaults: @unchecked Sendable {
             as? NSNumber)?.doubleValue ?? 0
         let localMark = (local.object(forKey: Self.updatedMarkerKey)
             as? NSNumber)?.doubleValue ?? 0
-        // Newer side wins differing keys. Equal/absent markers are the
-        // legacy pre-marker state: the shared suite wins conflicts and
-        // missing keys union-fill from either side (nothing is deleted
-        // on a guess). With a strictly newer side, its deletions also
-        // win: a known key absent there is removed from the stale side
-        // instead of being resurrected by union-fill.
+        let suiteKeyMarks = suite.object(forKey: Self.keyMarkerKey)
+            as? [String: NSNumber] ?? [:]
+        let localKeyMarks = local.object(forKey: Self.keyMarkerKey)
+            as? [String: NSNumber] ?? [:]
+        // Per key: the side with the strictly newer per-key stamp
+        // wins, including its deletions (tombstone: stamp present,
+        // value absent). Keys with no per-key stamp on either side
+        // are legacy pre-marker state and fall back to the global
+        // marker rule: newer side wins, equal/absent markers let the
+        // shared suite win conflicts and union-fill missing keys
+        // (nothing is deleted on a guess).
         let localIsNewer = localMark > suiteMark
         let strictlyNewer = localMark != suiteMark
         var keys = Set(SakinaDefaults.knownKeys)
@@ -98,10 +139,29 @@ final class SakinaDefaults: @unchecked Sendable {
         where key.hasPrefix("timings-cache-") { keys.insert(key) }
         for key in local.dictionaryRepresentation().keys
         where key.hasPrefix("timings-cache-") { keys.insert(key) }
+        var mergedKeyMarks: [String: NSNumber] = [:]
         for key in keys {
             let inSuite = suite.object(forKey: key)
             let inLocal = local.object(forKey: key)
-            if localIsNewer {
+            let sMark = suiteKeyMarks[key]?.doubleValue
+            let lMark = localKeyMarks[key]?.doubleValue
+            if let m = [sMark, lMark].compactMap({ $0 }).max() {
+                mergedKeyMarks[key] = NSNumber(value: m)
+            }
+            if sMark != nil || lMark != nil {
+                if (lMark ?? 0) > (sMark ?? 0) {
+                    if let inLocal { suite.set(inLocal, forKey: key) }
+                    else if inSuite != nil {
+                        suite.removeObject(forKey: key)
+                    }
+                } else if let inSuite {
+                    local.set(inSuite, forKey: key)
+                } else if inLocal != nil, (sMark ?? 0) > (lMark ?? 0) {
+                    local.removeObject(forKey: key)
+                } else if let inLocal {
+                    suite.set(inLocal, forKey: key)
+                }
+            } else if localIsNewer {
                 if let inLocal { suite.set(inLocal, forKey: key) }
                 else if strictlyNewer, inSuite != nil {
                     suite.removeObject(forKey: key)
@@ -116,20 +176,52 @@ final class SakinaDefaults: @unchecked Sendable {
             }
         }
         // Reconciled: both sides now hold the winning values. Stamp
-        // both with the winning marker and flag the migration done so
-        // no later launch re-runs it as a legacy union-fill.
+        // both with the winning markers and flag the migration done so
+        // no later launch re-runs it as a legacy union-fill. Writes
+        // are skipped when already equal, so a clean launch writes
+        // nothing at all.
         let mark = max(suiteMark, localMark)
         if mark > 0 {
-            suite.set(mark, forKey: Self.updatedMarkerKey)
-            local.set(mark, forKey: Self.updatedMarkerKey)
+            if suiteMark != mark {
+                suite.set(mark, forKey: Self.updatedMarkerKey)
+            }
+            if localMark != mark {
+                local.set(mark, forKey: Self.updatedMarkerKey)
+            }
         }
-        suite.set(true, forKey: Self.migrationDoneKey)
-        local.set(true, forKey: Self.migrationDoneKey)
+        if !mergedKeyMarks.isEmpty {
+            if (suite.object(forKey: Self.keyMarkerKey)
+                    as? [String: NSNumber]) != mergedKeyMarks {
+                suite.set(mergedKeyMarks, forKey: Self.keyMarkerKey)
+            }
+            if (local.object(forKey: Self.keyMarkerKey)
+                    as? [String: NSNumber]) != mergedKeyMarks {
+                local.set(mergedKeyMarks, forKey: Self.keyMarkerKey)
+            }
+        }
+        if suite.object(forKey: Self.migrationDoneKey) as? Bool != true {
+            suite.set(true, forKey: Self.migrationDoneKey)
+        }
+        if local.object(forKey: Self.migrationDoneKey) as? Bool != true {
+            local.set(true, forKey: Self.migrationDoneKey)
+        }
     }
-    private func stampMarker() {
+    private func stampMarker(forKey key: String) {
+        guard !Self.ephemeralKeys.contains(key) else { return }
         let now = Date().timeIntervalSince1970 * 1000
         suite?.set(now, forKey: Self.updatedMarkerKey)
         local.set(now, forKey: Self.updatedMarkerKey)
+        // Per-key stamp, written directly (never through set(), which
+        // would recurse into stamping). Only known settings keys are
+        // tracked; timings-cache entries reconcile by global marker.
+        guard Self.knownKeys.contains(key) else { return }
+        var marks = (suite?.object(forKey: Self.keyMarkerKey)
+            as? [String: NSNumber])
+            ?? (local.object(forKey: Self.keyMarkerKey)
+                as? [String: NSNumber]) ?? [:]
+        marks[key] = NSNumber(value: now)
+        suite?.set(marks, forKey: Self.keyMarkerKey)
+        local.set(marks, forKey: Self.keyMarkerKey)
     }
     static let knownKeys = ["adhanMaster", "adhan-muezzin", "salawat-interval", "salawat-anchor", "salawat-voice", "salawat-scheduled-voice",
         "adhan-Fajr", "adhan-Dhuhr", "adhan-Asr", "adhan-Maghrib", "adhan-Isha",
@@ -143,22 +235,51 @@ final class SakinaDefaults: @unchecked Sendable {
         "prayer-method", "prayer-school",
         "queue", "index", "position", "isPlaying", "duration",
         "updatedAt", "repeatOne", "nativeActive"]
-    func object(forKey defaultName: String) -> Any? {
-        if let v = suite?.object(forKey: defaultName) { return v }
-        if let v = local.object(forKey: defaultName) {
-            suite?.set(v, forKey: defaultName) // backfill shared suite
-            stampMarker()
-            return v
+    /// A value is storable only if every number inside it is finite
+    /// (NaN/Infinity handed to UserDefaults can throw, and Int(NaN)
+    /// in the widget crashes) and its size is sane. Central guard for
+    /// every write, whatever the caller (bridge, intents, scheduler).
+    static func isStorable(_ value: Any, depth: Int = 0) -> Bool {
+        guard depth <= 4 else { return false }
+        switch value {
+        case let n as NSNumber:
+            // Bool NSNumbers are finite by construction.
+            return n.doubleValue.isFinite
+        case let d as Data:
+            return d.count <= 8_000_000
+        case let str as String:
+            return str.count <= 1_000_000
+        case let dict as [String: Any]:
+            return dict.count <= 1000 && dict.values.allSatisfy {
+                isStorable($0, depth: depth + 1)
+            }
+        case let arr as [Any]:
+            return arr.count <= 1000 && arr.allSatisfy {
+                isStorable($0, depth: depth + 1)
+            }
+        default:
+            return true
         }
-        return nil
+    }
+    func object(forKey defaultName: String) -> Any? {
+        // Pure read: no backfill write, no marker stamp. A key only
+        // in local defaults is merged into the suite at next init's
+        // reconciliation; until then the fallback below serves it.
+        if let v = suite?.object(forKey: defaultName) { return v }
+        return local.object(forKey: defaultName)
     }
     func set(_ value: Any?, forKey defaultName: String) {
         // Explicit nil = remove on both sides (never hand nil to
         // UserDefaults.set, whose nil behaviour is not a contract).
         guard let value else { removeObject(forKey: defaultName); return }
+        guard Self.isStorable(value) else { return }
+        // Skip no-op writes: the page re-syncs the same settings and
+        // playback state constantly, and each write is dual-store.
+        let current = object(forKey: defaultName)
+        if let current, (current as AnyObject).isEqual(value) { return }
         suite?.set(value, forKey: defaultName)
         local.set(value, forKey: defaultName)
-        stampMarker()
+        stampMarker(forKey: defaultName)
     }
     func dictionary(forKey defaultName: String) -> [String: Any]? {
         object(forKey: defaultName) as? [String: Any]
@@ -175,18 +296,29 @@ final class SakinaDefaults: @unchecked Sendable {
         return Array(out)
     }
     func removeObject(forKey defaultName: String) {
+        let existed = object(forKey: defaultName) != nil
         suite?.removeObject(forKey: defaultName)
         local.removeObject(forKey: defaultName)
-        stampMarker()
+        // Stamp even a no-op removal of a known key: the stamp is the
+        // tombstone that stops the other side resurrecting the value.
+        if existed || Self.knownKeys.contains(defaultName) {
+            stampMarker(forKey: defaultName)
+        }
     }
     func bool(forKey defaultName: String) -> Bool {
         object(forKey: defaultName) as? Bool ?? false
     }
     func integer(forKey defaultName: String) -> Int {
-        (object(forKey: defaultName) as? NSNumber)?.intValue ?? 0
+        // Never Int(non-finite / out-of-range): clamp through Double.
+        guard let n = object(forKey: defaultName) as? NSNumber,
+              n.doubleValue.isFinite else { return 0 }
+        return Int(min(max(n.doubleValue, -1_000_000_000),
+                       1_000_000_000))
     }
     func double(forKey defaultName: String) -> Double {
-        (object(forKey: defaultName) as? NSNumber)?.doubleValue ?? 0
+        guard let n = object(forKey: defaultName) as? NSNumber,
+              n.doubleValue.isFinite else { return 0 }
+        return n.doubleValue
     }
     func data(forKey defaultName: String) -> Data? {
         object(forKey: defaultName) as? Data
@@ -195,7 +327,10 @@ final class SakinaDefaults: @unchecked Sendable {
         object(forKey: defaultName) as? String
     }
     @discardableResult func synchronize() -> Bool {
-        _ = suite?.synchronize(); return local.synchronize()
+        // Deprecated and unnecessary since iOS 12 (writes are already
+        // persisted by the system); kept as a no-op so existing call
+        // sites stay valid without paying for a forced flush.
+        true
     }
 }
 
@@ -207,35 +342,64 @@ struct SakinaTrack: Codable, Equatable {
 }
 
 enum SakinaState {
+    /// Hard caps for anything arriving from the page bridge or an
+    /// intent: a queue is at most a few hundred tracks, a track is
+    /// at most 48 hours, text fields are display strings.
+    static let maxQueueCount = 500
+    static let maxTrackSeconds: Double = 48 * 3600
+    static func cleanSeconds(_ v: Double) -> Double {
+        v.isFinite ? min(max(v, 0), maxTrackSeconds) : 0
+    }
+    static func cleanTrack(_ t: SakinaTrack) -> SakinaTrack? {
+        guard t.url.count <= 2048, let u = URL(string: t.url),
+              u.scheme == "https" || u.scheme == "http" else { return nil }
+        var out = t
+        out.title = String(t.title.prefix(300))
+        out.reciter = String(t.reciter.prefix(200))
+        if let art = t.artwork {
+            out.artwork = (art.count <= 2048
+                && URL(string: art)?.scheme == "https") ? art : nil
+        }
+        return out
+    }
     static var queue: [SakinaTrack] {
         get {
             guard let d = SakinaShared.defaults.data(forKey: "queue"),
                   let q = try? JSONDecoder().decode([SakinaTrack].self, from: d) else { return [] }
-            return q
+            return Array(q.prefix(maxQueueCount))
         }
         set {
-            SakinaShared.defaults.set(try? JSONEncoder().encode(newValue), forKey: "queue")
+            let clean = Array(newValue.prefix(maxQueueCount))
+                .compactMap(cleanTrack)
+            SakinaShared.defaults.set(try? JSONEncoder().encode(clean), forKey: "queue")
         }
     }
     static var index: Int {
         get { SakinaShared.defaults.integer(forKey: "index") }
-        set { SakinaShared.defaults.set(newValue, forKey: "index") }
+        set { SakinaShared.defaults.set(min(max(newValue, 0), maxQueueCount),
+                                        forKey: "index") }
     }
     static var position: Double {
-        get { SakinaShared.defaults.double(forKey: "position") }
-        set { SakinaShared.defaults.set(newValue, forKey: "position") }
+        get { cleanSeconds(SakinaShared.defaults.double(forKey: "position")) }
+        set { SakinaShared.defaults.set(cleanSeconds(newValue), forKey: "position") }
     }
     static var isPlaying: Bool {
         get { SakinaShared.defaults.bool(forKey: "isPlaying") }
         set { SakinaShared.defaults.set(newValue, forKey: "isPlaying") }
     }
     static var duration: Double {
-        get { SakinaShared.defaults.double(forKey: "duration") }
-        set { SakinaShared.defaults.set(newValue, forKey: "duration") }
+        get { cleanSeconds(SakinaShared.defaults.double(forKey: "duration")) }
+        set { SakinaShared.defaults.set(cleanSeconds(newValue), forKey: "duration") }
     }
     static var updatedAt: Double {
-        get { SakinaShared.defaults.double(forKey: "updatedAt") }
-        set { SakinaShared.defaults.set(newValue, forKey: "updatedAt") }
+        get {
+            let v = SakinaShared.defaults.double(forKey: "updatedAt")
+            return v.isFinite && v > 0 ? v : 0
+        }
+        set {
+            guard newValue.isFinite, newValue > 0 else { return }
+            SakinaShared.defaults.set(newValue, forKey: "updatedAt")
+        }
     }
     /// True while the native engine (widget/lock screen) owns playback.
     /// Web track-sync messages must not overwrite this state; the page
@@ -249,10 +413,11 @@ enum SakinaState {
     static var livePosition: Double {
         var p = position
         if isPlaying, updatedAt > 0 {
-            p += max(0, Date().timeIntervalSince1970 - updatedAt)
+            let elapsed = Date().timeIntervalSince1970 - updatedAt
+            if elapsed.isFinite { p += max(0, elapsed) }
         }
         if duration > 0 { p = min(p, duration) }
-        return max(0, p)
+        return cleanSeconds(p)
     }
     static var repeatOne: Bool {
         get { SakinaShared.defaults.bool(forKey: "repeatOne") }
@@ -264,20 +429,38 @@ enum SakinaState {
     }
     static func save(track: SakinaTrack, queue newQueue: [SakinaTrack]?,
                      position pos: Double, playing: Bool, duration dur: Double = 0) {
+        let cleanPos = cleanSeconds(pos)
+        let trackChanged = current?.url != track.url
+            || current?.title != track.title
         if let newQueue, !newQueue.isEmpty {
-            queue = newQueue
+            // Only rewrite the queue (JSON + dual-store write) when it
+            // actually changed; the bridge re-sends it every tick.
+            if newQueue != queue { queue = newQueue }
             // Queue items carry no artwork, so full equality with the
             // current track (which has artwork) never matched and the
             // index reset to 0 on every sync. Match by url + title.
-            index = newQueue.firstIndex {
+            let newIndex = newQueue.firstIndex {
                 $0.url == track.url && $0.title == track.title
             } ?? newQueue.firstIndex { $0.url == track.url } ?? 0
+            if newIndex != index { index = newIndex }
         } else if current?.url != track.url {
             queue = [track]; index = 0
         }
-        position = pos; isPlaying = playing
-        if dur > 0 { duration = dur }
-        updatedAt = Date().timeIntervalSince1970
+        // Position ticks arrive every few seconds while playing and
+        // livePosition extrapolates from updatedAt, so persisting
+        // every tick is waste: write on track/play-state change, on
+        // pause (the exact resume spot matters), or when the stored
+        // spot is at least 15s behind the reported one.
+        let playingChanged = playing != isPlaying
+        if trackChanged || playingChanged || !playing
+            || abs(cleanPos - position) >= 15 {
+            position = cleanPos
+            updatedAt = Date().timeIntervalSince1970
+        }
+        if playingChanged { isPlaying = playing }
+        if dur > 0, abs(cleanSeconds(dur) - duration) > 0.5 {
+            duration = dur
+        }
     }
 }
 
@@ -296,7 +479,18 @@ enum SakinaLocation {
               !(lat == 0 && lng == 0) else { return nil }
         return (lat, lng)
     }
-    static func save(latitude: Double, longitude: Double, city: String? = nil) {
+    /// ~11 m at 4 decimals: far more precision than prayer times
+    /// need, and the stored/sent coordinate is never the raw GPS fix.
+    static func rounded(_ v: Double) -> Double {
+        (v * 10000).rounded() / 10000
+    }
+    static func save(latitude rawLat: Double, longitude rawLng: Double,
+                     city: String? = nil) {
+        guard rawLat.isFinite, rawLng.isFinite,
+              (-90...90).contains(rawLat),
+              (-180...180).contains(rawLng),
+              !(rawLat == 0 && rawLng == 0) else { return }
+        let latitude = rounded(rawLat), longitude = rounded(rawLng)
         let d = SakinaShared.defaults
         // A fix far from the previous one with no city name must not
         // keep showing the old city next to the new coordinates.
@@ -307,7 +501,9 @@ enum SakinaLocation {
         }
         d.set(latitude, forKey: "loc-lat")
         d.set(longitude, forKey: "loc-lng")
-        if let city, !city.isEmpty { d.set(city, forKey: "loc-city") }
+        if let city, !city.isEmpty {
+            d.set(String(city.prefix(100)), forKey: "loc-city")
+        }
         d.set(Date().timeIntervalSince1970, forKey: "loc-updatedAt")
         d.synchronize()
     }
@@ -328,15 +524,33 @@ enum SakinaLocation {
               !(lat == 0 && lng == 0) else { return nil }
         return (lat, lng)
     }
-    /// The coordinate prayer times/widget actually follow: the app's
-    /// saved GPS fix FIRST, the page-synced city only as fallback.
-    /// The page syncs its default city (Riyadh) on load before/without
-    /// a GPS fix; when that default outranked GPS, the widget showed
-    /// Riyadh times while the app showed the user's real city. A page
-    /// sync can therefore never pin the default over a real fix —
-    /// method/school from the page still apply either way.
+    /// The coordinate prayer times/widget actually follow: the
+    /// page-synced coordinate FIRST — it is exactly what the in-app
+    /// page computes and displays its times from (explicit city pick,
+    /// or the native GPS fix the page adopted and synced back), so
+    /// widget/notification times match the app to the minute. The
+    /// raw GPS fix outranking it made the widget compute from a
+    /// different point than the page and drift by minutes (user
+    /// device, 2026-12-25: app Isha 6:40, widget 6:42, same city).
+    /// One exception: a page coordinate that is still the built-in
+    /// Riyadh default (synced before any pick/fix) never outranks a
+    /// real GPS fix far from Riyadh — that was the old
+    /// widget-on-Riyadh bug. The prayerSettings sync guard already
+    /// keeps a default sync from overwriting a saved fix; this is
+    /// the belt to that suspenders for a first-install sync that
+    /// landed before the first fix.
     static var effectiveCoordinate: (latitude: Double, longitude: Double)? {
-        coordinate ?? prayerCoordinate
+        if let page = prayerCoordinate {
+            let pageIsDefault = abs(page.latitude - 24.7136) < 0.5
+                && abs(page.longitude - 46.6753) < 0.5
+            if pageIsDefault, let gps = coordinate,
+               (abs(gps.latitude - 24.7136) >= 0.5
+                || abs(gps.longitude - 46.6753) >= 0.5) {
+                return gps
+            }
+            return page
+        }
+        return coordinate
     }
     static var prayerMethod: Int {
         let d = SakinaShared.defaults
@@ -347,29 +561,38 @@ enum SakinaLocation {
     static var prayerSchool: Int {
         SakinaShared.defaults.integer(forKey: "prayer-school") == 1 ? 1 : 0
     }
-    /// Page sync. Coordinates are stored as the fallback only;
-    /// effectiveCoordinate keeps a saved GPS fix ahead of them, so
-    /// syncing the page's default city never pins it over GPS.
-    static func savePrayerSettings(latitude: Double, longitude: Double,
+    /// Page sync. These coordinates are the single source of truth
+    /// for widget/notification times (see effectiveCoordinate); the
+    /// sync guard in the app keeps a default-city sync from
+    /// overwriting a real fix here.
+    static func savePrayerSettings(latitude rawLat: Double,
+                                   longitude rawLng: Double,
                                    city: String?, method: Int, school: Int) {
-        guard (-90...90).contains(latitude), (-180...180).contains(longitude),
-              !(latitude == 0 && longitude == 0) else { return }
+        guard rawLat.isFinite, rawLng.isFinite,
+              (-90...90).contains(rawLat),
+              (-180...180).contains(rawLng),
+              !(rawLat == 0 && rawLng == 0) else { return }
+        let latitude = rounded(rawLat), longitude = rounded(rawLng)
         let d = SakinaShared.defaults
         d.set(latitude, forKey: "prayer-lat")
         d.set(longitude, forKey: "prayer-lng")
-        if let city, !city.isEmpty { d.set(city, forKey: "prayer-city") }
+        if let city, !city.isEmpty {
+            d.set(String(city.prefix(100)), forKey: "prayer-city")
+        }
         d.set([1, 2, 3, 4, 5, 8, 9, 10, 11, 13].contains(method) ? method : 4,
               forKey: "prayer-method")
         d.set(school == 1 ? 1 : 0, forKey: "prayer-school")
         d.synchronize()
     }
     /// AlAdhan timings URL for a date: by the effective coordinate
-    /// (saved GPS fix first, page city fallback), otherwise the
-    /// Riyadh/Umm al-Qura fallback.
+    /// (the page-synced coordinate the app displays from), otherwise
+    /// the Riyadh/Umm al-Qura fallback. Same endpoint, method and
+    /// school the page itself calls, so the returned minutes are
+    /// identical.
     static func timingsURL(date: Date, method: Int) -> URL? {
         let day = SakinaShared.posixFormatter("dd-MM-yyyy").string(from: date)
         if let c = effectiveCoordinate {
-            return URL(string: "https://api.aladhan.com/v1/timings/\(day)?latitude=\(c.latitude)&longitude=\(c.longitude)&method=\(prayerMethod)&school=\(prayerSchool)")
+            return URL(string: "https://api.aladhan.com/v1/timings/\(day)?latitude=\(rounded(c.latitude))&longitude=\(rounded(c.longitude))&method=\(prayerMethod)&school=\(prayerSchool)")
         }
         return URL(string: "https://api.aladhan.com/v1/timingsByCity/\(day)?city=Riyadh&country=Saudi%20Arabia&method=\(prayerMethod)&school=\(prayerSchool)")
     }
@@ -387,6 +610,8 @@ extension Notification.Name {
 final class NativePlayer: NSObject, @unchecked Sendable {
     static let shared = NativePlayer()
     private var player: AVPlayer?
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var artworkCache: [String: MPMediaItemArtwork] = [:]
     private var endObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
@@ -469,12 +694,12 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         default: break
         }
         notifyChanged()
-        WidgetCenter.shared.reloadAllTimelines()
+        SakinaWidgetKinds.reloadPlayer()
     }
 
     @MainActor
     func seek(to seconds: Double) {
-        let target = max(0, seconds)
+        let target = SakinaState.cleanSeconds(seconds)
         SakinaState.position = target
         SakinaState.updatedAt = Date().timeIntervalSince1970
         // No native player = the web page (or nothing) owns playback.
@@ -497,7 +722,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         SakinaState.index = i; SakinaState.position = 0
         loadAndPlay()
         notifyChanged()
-        WidgetCenter.shared.reloadAllTimelines()
+        SakinaWidgetKinds.reloadPlayer()
     }
 
     func notifyChanged() {
@@ -507,7 +732,15 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     @MainActor
     private func play() {
         guard let track = SakinaState.current, let url = URL(string: track.url),
-              url.scheme == "https" || url.scheme == "http" else { return }
+              url.scheme == "https" || url.scheme == "http" else {
+            // Nothing playable: never leave nativeActive claiming the
+            // native engine owns playback (it blocks page sync).
+            SakinaState.isPlaying = false
+            SakinaState.nativeActive = false
+            SakinaState.updatedAt = Date().timeIntervalSince1970
+            notifyChanged()
+            return
+        }
         configureSession(); configureRemote(); configureSessionObservers()
         if player == nil || (player?.currentItem?.asset as? AVURLAsset)?.url != url {
             loadAndPlay(); return
@@ -564,9 +797,26 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     }
 
     @MainActor
+    /// A track that fails to load must release native ownership:
+    /// nativeActive stuck true blocked every page sync and froze
+    /// the mini player on a dead track (audit high 22).
+    @MainActor
+    private func handleLoadFailure() {
+        SakinaState.isPlaying = false
+        SakinaState.nativeActive = false
+        SakinaState.updatedAt = Date().timeIntervalSince1970
+        if let track = SakinaState.current { updateNowPlaying(track) }
+        notifyChanged()
+        SakinaWidgetKinds.reloadPlayer()
+    }
+
+    @MainActor
     private func loadAndPlay() {
         guard let track = SakinaState.current, let url = URL(string: track.url),
-              url.scheme == "https" || url.scheme == "http" else { return }
+              url.scheme == "https" || url.scheme == "http" else {
+            handleLoadFailure()
+            return
+        }
         configureSession(); configureRemote(); configureSessionObservers()
         let item = AVPlayerItem(url: url)
         if let player { player.replaceCurrentItem(with: item) }
@@ -586,15 +836,36 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 self?.notifyChanged()
             }
         }
-        // Hard failure: stored state must stop claiming "playing".
+        // Hard failure mid-playback: stop claiming "playing" and
+        // release native ownership so the page can take over again.
         failObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item,
             queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.handleLoadFailure() }
+        }
+        // Initial-load failure never posts FailedToPlayToEndTime; it
+        // only flips item.status to .failed. Observe it, and use
+        // readyToPlay to fill in duration/artwork in Now Playing.
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = item.observe(\.status,
+                                             options: [.new]) {
+            [weak self] item, _ in
             Task { @MainActor in
-                SakinaState.isPlaying = false
-                SakinaState.updatedAt = Date().timeIntervalSince1970
-                self?.notifyChanged()
-                WidgetCenter.shared.reloadAllTimelines()
+                guard let self, self.player?.currentItem === item
+                else { return }
+                switch item.status {
+                case .failed:
+                    self.handleLoadFailure()
+                case .readyToPlay:
+                    if let d = item.duration.seconds,
+                       d.isFinite, d > 0 {
+                        SakinaState.duration = d
+                    }
+                    if let track = SakinaState.current {
+                        self.updateNowPlaying(track)
+                    }
+                default: break
+                }
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -617,14 +888,16 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         notifyChanged()
     }
 
-    /// Keep stored position fresh while playing (1s) so the widget,
-    /// lock screen and a reopened app all agree on the spot.
+    /// Keep the stored spot fresh while playing, but at 15s — not
+    /// every second. livePosition extrapolates between writes, and
+    /// pause()/seek() persist the exact spot, so a 1s dual-store
+    /// write loop bought nothing (audit high 21).
     private var timeObserver: Any?
     @MainActor
     private func startTimeObserver() {
         guard timeObserver == nil, let player else { return }
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 1, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 15, preferredTimescale: 600),
             queue: .main) { t in
             guard SakinaState.isPlaying, t.seconds.isFinite else { return }
             SakinaState.position = t.seconds
@@ -660,13 +933,58 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.reciter,
             MPNowPlayingInfoPropertyPlaybackRate: SakinaState.isPlaying ? 1.0 : 0.0,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: SakinaState.position,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime:
+                SakinaState.cleanSeconds(SakinaState.livePosition),
         ]
-        if let d = player?.currentItem?.duration.seconds, d.isFinite, d > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = d
-            SakinaState.duration = d
+        // Duration: live item first, stored duration as fallback so
+        // the lock screen shows a scrubber before the item is ready.
+        var duration = SakinaState.duration
+        if let d = player?.currentItem?.duration.seconds,
+           d.isFinite, d > 0 {
+            duration = SakinaState.cleanSeconds(d)
+            if abs(duration - SakinaState.duration) > 0.5 {
+                SakinaState.duration = duration
+            }
+        }
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        if let art = track.artwork, let cached = artworkCache[art] {
+            info[MPMediaItemPropertyArtwork] = cached
+        } else if let art = track.artwork {
+            fetchArtwork(art, forTrackURL: track.url)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    /// Cover art for Now Playing, fetched once per artwork URL
+    /// (https only, size-capped) and downsampled by UIImage decode
+    /// at display size via MPMediaItemArtwork's request handler.
+    private func fetchArtwork(_ art: String, forTrackURL: String) {
+        guard art.count <= 2048, let url = URL(string: art),
+              url.scheme == "https" else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            guard let data, data.count < 2_000_000,
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let image = UIImage(data: data) else { return }
+            let artwork = MPMediaItemArtwork(
+                boundsSize: CGSize(width: 300, height: 300)) { _ in image }
+            Task { @MainActor in
+                guard let self else { return }
+                self.artworkCache[art] = artwork
+                if self.artworkCache.count > 8 {
+                    self.artworkCache.removeAll()
+                    self.artworkCache[art] = artwork
+                }
+                // Refresh only if this track is still current.
+                if let current = SakinaState.current,
+                   current.url == forTrackURL {
+                    self.updateNowPlaying(current)
+                }
+            }
+        }.resume()
     }
 }
 
@@ -676,6 +994,11 @@ struct SakinaControlIntent: AudioPlaybackIntent {
     init() { action = "playpause" }
     init(action: String) { self.action = action }
     func perform() async throws -> some IntentResult {
+        // Intents can be invoked with arbitrary parameters (Shortcuts):
+        // only the known transport actions ever reach the player.
+        let allowed = ["playpause", "resume", "next", "prev",
+                       "shuffle", "repeat", "stop"]
+        guard allowed.contains(action) else { return .result() }
         await NativePlayer.shared.handle(action)
         return .result()
     }
@@ -723,8 +1046,13 @@ enum SakinaNotify {
         "rifaat", "abdulbasit", "husary", "shuaisha", "mustafa",
         "afasy", "qatami", "dosari", "turkey"]
     /// Voices whose adhan-<key>.caf is actually in the app bundle.
-    /// Add a key here only together with its .caf file.
-    static let bundledAdhanVoices: Set<String> = []
+    /// All 13 bundled 2026-12-25 (28s, mono 22050Hz, loudness-
+    /// normalized from the same recordings the page streams), after
+    /// the empty set made every native notification fall back to
+    /// adhan.caf (Azhar) while the open page played the chosen
+    /// muezzin — two adhans at once. Add a key here only together
+    /// with its .caf file.
+    static let bundledAdhanVoices: Set<String> = Set(adhanVoices)
     static var adhanMuezzin: String? {
         get {
             guard let v = d.string(forKey: "adhan-muezzin"),
@@ -1031,8 +1359,12 @@ struct SakinaTodayTasks: Codable, Equatable {
     /// a stale page load (updatedAt 0 / older) never erases a newer
     /// widget or notification check.
     static func applyWebState(date: String, done: [String],
-                              salawat: Int, updatedAt: Double) {
-        guard date == dateKey() else { return }
+                              salawat: Int, updatedAt rawUpdatedAt: Double) {
+        guard date == dateKey(), rawUpdatedAt.isFinite else { return }
+        // A far-future timestamp would win last-write-wins forever
+        // and freeze out widget/notification checks; clamp to now
+        // plus a small clock-skew allowance.
+        let updatedAt = min(max(rawUpdatedAt, 0), nowMs() + 60_000)
         let current = load()
         guard updatedAt >= current.updatedAt else { return }
         var next = SakinaTodayTasks(date: date, done: done,
@@ -1125,16 +1457,21 @@ enum PrayerScheduler {
             }
         }
     }
-    /// Apply the loudest delivery iOS currently permits to content.
+    /// Apply delivery level + sound. ONLY the adhan itself (and its
+    /// explicit test) is time-sensitive / critical: everything else
+    /// — pre-prayer, adhkar, salawat, custom dhikr, task reminders —
+    /// is .active, so it respects Focus instead of breaking through
+    /// it many times a day (audit high 20).
     static func applyAudible(_ content: UNMutableNotificationContent,
-                             soundName: String) {
-        content.relevanceScore = 1.0
-        if criticalEnabled {
+                             soundName: String,
+                             adhan: Bool = false) {
+        content.relevanceScore = adhan ? 1.0 : 0.5
+        if adhan, criticalEnabled {
             content.interruptionLevel = .critical
             content.sound = UNNotificationSound.criticalSoundNamed(
                 UNNotificationSoundName(soundName), withAudioVolume: 1.0)
         } else {
-            content.interruptionLevel = .timeSensitive
+            content.interruptionLevel = adhan ? .timeSensitive : .active
             content.sound = UNNotificationSound(
                 named: UNNotificationSoundName(soundName))
         }
@@ -1242,8 +1579,8 @@ enum PrayerScheduler {
     // the next task day. One slot is held back for a user-tapped test
     // notification, so the total including a test stays ≤64.
     // Worst case (20 custom, pre-prayer on): fixed 23, remaining
-    // 63−23=40 → 3 full days ×(10 prayer+3 tasks)=39 + 1 nearest
-    // prayer event = 63 scheduled + 1 test = 64. ✓
+    // 62−23=39 → 3 full days ×(10 prayer+3 tasks)=39 = 62 scheduled
+    // + 1 horizon warning + 1 test = 64. ✓
     // No custom, pre-prayer on: fixed 3 → 5 prayer days (50) +
     // 3 task days (9) = 62 total. Adhan-only, no custom: fixed 3 →
     // 7 prayer days (35) + 3 task days (9) = 47 total.
@@ -1268,7 +1605,7 @@ enum PrayerScheduler {
             .filter { SakinaNotify.adhkarOn($0) }.count
             + (SakinaNotify.salawatInterval > 0 ? 1 : 0)
             + SakinaNotify.customAdhkar.filter(\.enabled).count
-        var remaining = max(0, 63 - fixed) // 64 cap − 1 test slot
+        var remaining = max(0, 62 - fixed) // 64 cap − test − horizon-warning slots
         let basePrayerDays = preMinutes > 0 ? 5 : 7
         let baseTaskDays = 3
         var budget = NotificationBudget(prayerDays: 0, extraPrayerEvents: 0,
@@ -1300,6 +1637,23 @@ enum PrayerScheduler {
         registerCategories()
         refreshCriticalSetting()
         let center = UNUserNotificationCenter.current()
+        // Never add pending requests the user has not authorized:
+        // permission is requested only on an explicit enable/test
+        // (audit high 20), and phantom requests added before that
+        // would sit in the 64-slot budget undelivered. The explicit
+        // path that grants permission schedules right after granting.
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                scheduleAllAuthorized(center: center, done: done)
+            default:
+                done()
+            }
+        }
+    }
+
+    private static func scheduleAllAuthorized(
+        center: UNUserNotificationCenter, done: @escaping () -> Void) {
         center.getPendingNotificationRequests { pending in
             let ids = pending.map(\.identifier)
             // Drop dated prayer/task requests whose day has passed and
@@ -1348,7 +1702,7 @@ enum PrayerScheduler {
             if wanted > 0, let existingInterval,
                abs(existingInterval - TimeInterval(wanted * 60)) < 1,
                SakinaShared.defaults.integer(forKey: "salawat-scheduled-voice") == SakinaNotify.salawatVoice,
-               SakinaShared.defaults.integer(forKey: "salawat-scheduled-audible") == 4 {
+               SakinaShared.defaults.integer(forKey: "salawat-scheduled-audible") == 5 {
                 // Already counting down correctly — leave it alone.
                 // Backfill the anchor for schedules created by older
                 // versions so the card can show the next fire time.
@@ -1370,10 +1724,11 @@ enum PrayerScheduler {
                   budget.prayerHorizon > 0 else {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
-                })
+                } + ["adhan-horizon-warning"])
                 done()
                 return
             }
+            scheduleHorizonWarning(center, horizonDays: budget.prayerHorizon)
             // Adhan: only replace a day's notifications AFTER its timings
             // are in hand (network or cache). The old code deleted every
             // pending adhan first, so one failed fetch on app open silently
@@ -1451,7 +1806,8 @@ enum PrayerScheduler {
                             content.title = "حان وقت صلاة \(arabic)"
                             content.body = "الله أكبر، الله أكبر · حي على الصلاة\nفضلها: ﴿إِنَّ الصَّلَاةَ تَنْهَىٰ عَنِ الْفَحْشَاءِ وَالْمُنكَرِ﴾ [العنكبوت: ٤٥]، والصلوات الخمس كفّارة لما بينهن ما اجتُنبت الكبائر (رواه مسلم)."
                             stampTask(content, key: key.lowercased(), date: prayerAt)
-                            applyAudible(content, soundName: SakinaNotify.adhanSoundName)
+                            applyAudible(content, soundName: SakinaNotify.adhanSoundName,
+                                         adhan: true)
                             let comps = Calendar.current.dateComponents(
                                 [.year, .month, .day, .hour, .minute], from: prayerAt)
                             candidates.append((prayerAt, UNNotificationRequest(
@@ -1488,6 +1844,37 @@ enum PrayerScheduler {
             }
             // done() fires from fetchDone() once all fetches landed.
         }
+    }
+
+    /// Last-resort guard for C2: the adhan horizon is 5–7 days and
+    /// BGAppRefresh is discretionary (and dead after a force-quit).
+    /// If Sakina has not been opened by the morning of the last
+    /// scheduled day, one plain notification asks the user to open
+    /// it so the schedule renews — instead of the adhan silently
+    /// stopping. Every scheduleAll run pushes it back out.
+    static func scheduleHorizonWarning(_ center: UNUserNotificationCenter,
+                                       horizonDays: Int) {
+        center.removePendingNotificationRequests(
+            withIdentifiers: ["adhan-horizon-warning"])
+        guard horizonDays >= 2,
+              let lastDay = Calendar.current.date(
+                byAdding: .day, value: horizonDays - 1, to: Date())
+        else { return }
+        var comps = Calendar.current.dateComponents(
+            [.year, .month, .day], from: lastDay)
+        comps.hour = 9; comps.minute = 0
+        guard let fire = Calendar.current.date(from: comps),
+              fire > Date().addingTimeInterval(6 * 3600) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "سكينة"
+        content.body = "افتح سكينة عشان مواقيت الأذان تتجدد وما تقفش."
+        content.interruptionLevel = .active
+        content.relevanceScore = 0.5
+        content.sound = .default
+        center.add(UNNotificationRequest(
+            identifier: "adhan-horizon-warning", content: content,
+            trigger: UNCalendarNotificationTrigger(
+                dateMatching: comps, repeats: false)))
     }
 
     static func scheduleAdhkar(_ center: UNUserNotificationCenter) {
@@ -1604,9 +1991,12 @@ enum PrayerScheduler {
                 as? UNTimeIntervalNotificationTrigger)?.timeInterval
             let sameText = (existing?.content.userInfo["customDhikrText"] as? String) == dhikr.text
                 && (existing?.content.userInfo["customDhikrPreset"] as? String) == dhikr.preset
+            // Requests scheduled by older builds are time-sensitive;
+            // they must be replaced once so the level actually drops.
+            let sameLevel = existing?.content.interruptionLevel == .active
             if let existingInterval,
                abs(existingInterval - TimeInterval(dhikr.intervalMinutes * 60)) < 1,
-               sameText { continue }
+               sameText, sameLevel { continue }
             center.removePendingNotificationRequests(withIdentifiers: [id])
             let content = UNMutableNotificationContent()
             content.title = "ذِكرك"
@@ -1621,7 +2011,8 @@ enum PrayerScheduler {
                 applyAudible(content, soundName: p.sound)
             } else {
                 content.sound = .default
-                content.interruptionLevel = .timeSensitive
+                content.interruptionLevel = .active
+                content.relevanceScore = 0.5
             }
             center.add(UNNotificationRequest(
                 identifier: id, content: content,
@@ -1638,7 +2029,7 @@ enum PrayerScheduler {
         guard minutes > 0 else { return }
         SakinaNotify.salawatAnchor = Date().timeIntervalSince1970
         SakinaShared.defaults.set(SakinaNotify.salawatVoice, forKey: "salawat-scheduled-voice")
-        SakinaShared.defaults.set(4, forKey: "salawat-scheduled-audible")
+        SakinaShared.defaults.set(5, forKey: "salawat-scheduled-audible")
         SakinaShared.defaults.synchronize()
         let content = UNMutableNotificationContent()
         content.title = "صلِّ على النبي ﷺ"
@@ -1695,7 +2086,8 @@ enum PrayerScheduler {
         let content = UNMutableNotificationContent()
         content.title = "تجربة الأذان"
         content.body = "كده هيوصلك الأذان وقت كل صلاة مفعّلة\nفضلها: ﴿إِنَّ الصَّلَاةَ تَنْهَىٰ عَنِ الْفَحْشَاءِ وَالْمُنكَرِ﴾ [العنكبوت: ٤٥]، والصلوات الخمس كفّارة لما بينهن ما اجتُنبت الكبائر (رواه مسلم)."
-        applyAudible(content, soundName: SakinaNotify.adhanSoundName)
+        applyAudible(content, soundName: SakinaNotify.adhanSoundName,
+                                         adhan: true)
         UNUserNotificationCenter.current().add(UNNotificationRequest(
             identifier: "adhan-test", content: content,
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)))
@@ -1703,10 +2095,13 @@ enum PrayerScheduler {
 
     private static func timingsCacheKey(date: Date) -> String {
         let f = SakinaShared.posixFormatter("dd-MM-yyyy")
-        // Keyed by the effective coordinate (GPS first), matching
-        // timingsURL, so cached times are never another city's.
+        // Keyed by the effective coordinate at 4-decimal precision,
+        // matching timingsURL, so cached times are never another
+        // point's. (2-decimal keys let a coordinate move of up to
+        // ~1 km share a cache entry; the fetch is fresh anyway, but
+        // the offline fallback must be the same point's times.)
         let locKey = (SakinaLocation.effectiveCoordinate.map {
-            "\(Int($0.latitude * 100))-\(Int($0.longitude * 100))"
+            "\(Int(($0.latitude * 10000).rounded()))-\(Int(($0.longitude * 10000).rounded()))"
         } ?? "riyadh") + "-m\(SakinaLocation.prayerMethod)s\(SakinaLocation.prayerSchool)"
         return "timings-cache-\(locKey)-\(f.string(from: date))"
     }
@@ -1742,19 +2137,44 @@ enum PrayerScheduler {
         }
     }
 
+    /// A timings payload is usable only complete and well-formed:
+    /// all six displayed times as HH:mm. Partial/garbled payloads
+    /// must never be cached or scheduled from.
+    static func validTimings(_ t: [String: String]?) -> [String: String]? {
+        guard let t else { return nil }
+        var out: [String: String] = [:]
+        for key in ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"] {
+            guard let raw = t[key], raw.count <= 16,
+                  let hhmm = raw.split(separator: " ").first,
+                  makeDate(day: Date(), time: String(hhmm)) != nil
+            else { return nil }
+            out[key] = String(hhmm)
+        }
+        return out
+    }
+
     static func fetchTimings(date: Date, completion: @escaping ([String: String]?) -> Void) {
+        // Cache first: prayer times for a given date/coordinate/
+        // method/school (all in the cache key) do not change, so a
+        // complete cached day needs no network at all. This makes
+        // scheduleAll and the background refresh fast and offline-
+        // safe instead of 5–7 network fetches on every open.
+        if let cached = validTimings(cachedTimings(date: date)) {
+            completion(cached)
+            return
+        }
         let cached = cachedTimings(date: date)
         guard let url = SakinaLocation.timingsURL(date: date, method: method)
         else { completion(cached); return }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         URLSession.shared.dataTask(with: request) { data, response, _ in
-            guard let data,
+            guard let data, data.count < 1_000_000,
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let d = json["data"] as? [String: Any],
-                  let timings = d["timings"] as? [String: String],
-                  timings["Fajr"] != nil, timings["Isha"] != nil else {
+                  let timings = validTimings(d["timings"] as? [String: String])
+            else {
                 completion(cached) // offline: last known timings, not Riyadh reset
                 return
             }
@@ -1819,11 +2239,13 @@ struct SakinaToggleAdhanIntent: AppIntent {
     init() { prayer = "Fajr" }
     init(prayer: String) { self.prayer = prayer }
     func perform() async throws -> some IntentResult {
+        guard SakinaNotify.prayers.contains(where: { $0.0 == prayer })
+        else { return .result() }
         SakinaNotify.setAdhan(prayer, !SakinaNotify.rawAdhanOn(prayer))
         // Wait for the reschedule to land before reloading, so the
         // widget never redraws from the pre-toggle schedule/state.
         await PrayerScheduler.scheduleAllAndWait()
-        WidgetCenter.shared.reloadAllTimelines()
+        SakinaWidgetKinds.reloadPrayer()
         return .result()
     }
 }
@@ -1834,11 +2256,13 @@ struct SakinaToggleAdhkarIntent: AppIntent {
     init() { kind = "morning" }
     init(kind: String) { self.kind = kind }
     func perform() async throws -> some IntentResult {
+        guard kind == "morning" || kind == "evening"
+        else { return .result() }
         SakinaNotify.setAdhkar(kind, !SakinaNotify.adhkarOn(kind))
         // Wait for the reschedule to land before reloading, so the
         // widget never redraws from the pre-toggle schedule/state.
         await PrayerScheduler.scheduleAllAndWait()
-        WidgetCenter.shared.reloadAllTimelines()
+        SakinaWidgetKinds.reloadPrayer()
         return .result()
     }
 }
@@ -1853,11 +2277,13 @@ struct SakinaToggleTodayTaskIntent: AppIntent {
     init() { task = "morning" }
     init(task: String) { self.task = task }
     func perform() async throws -> some IntentResult {
+        guard SakinaTodayTasks.allKeys.contains(task)
+        else { return .result() }
         SakinaTodayTasks.toggle(task)
         // Wait for the reschedule to land before reloading, so the
         // widget never redraws from the pre-toggle schedule/state.
         await PrayerScheduler.scheduleAllAndWait()
-        WidgetCenter.shared.reloadAllTimelines()
+        SakinaWidgetKinds.reloadTasks()
         return .result()
     }
 }
