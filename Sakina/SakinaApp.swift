@@ -444,7 +444,7 @@ struct WebView: UIViewRepresentable {
         cfg.userContentController.addUserScript(WKUserScript(source: """
             if (location.origin === 'https://alsakina.neocities.org')
               Object.defineProperty(window,'__sakinaCapabilities',{
-                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true})});
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true,previewAdhan:true})});
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
@@ -480,6 +480,7 @@ struct WebView: UIViewRepresentable {
         UIApplication.shared.isIdleTimerDisabled = false
         coordinator.stopObservingProgress()
         coordinator.cancelWakeLock()
+        coordinator.stopPreview()
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         uiView.uiDelegate = nil
@@ -490,6 +491,7 @@ struct WebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
                              WKScriptMessageHandler,
                              CLLocationManagerDelegate,
+                             AVAudioPlayerDelegate,
                              ASWebAuthenticationPresentationContextProviding {
         // Bridge: mirror the page player's current track/position into the
         // shared App Group so widget AudioPlaybackIntents can play/pause/next
@@ -544,23 +546,19 @@ struct WebView: UIViewRepresentable {
           renderNativeControls(); applySavedLocation(false);
           setTimeout(function(){applySavedLocation(true);},2500);
         };
-        function escHtml(v){return String(v==null?'':v)
-          .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
-          .replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
         function applySavedLocation(){
           if(!nativeState||!nativeState.location)return;
           var loc=nativeState.location;
           try{document.dispatchEvent(new CustomEvent('sakina-location',
             {detail:{latitude:loc.lat,longitude:loc.lng,accuracy:0,zone:loc.zone}}));}catch(e){}
         }
-        function row(label,inner){
-          return '<label style="display:flex;align-items:center;justify-content:space-between;gap:.6rem;padding:.45rem 0;border-bottom:1px solid rgba(128,128,128,.18)">'+
-            '<span>'+label+'</span>'+inner+'</label>';}
-        function toggle(key,on){
-          return '<input type="checkbox" data-native="'+key+'" '+(on?'checked':'')+
-            ' style="width:1.35rem;height:1.35rem;accent-color:#0b6b4f">';}
-        function renderNativeControls(){
-          if(!nativeState)return;
+        // Built once, then updated in place by key: an incoming
+        // snapshot must never replace this subtree (rebuilding
+        // its HTML dropped focus and reset the control under
+        // the user's finger) and never touches the page's active
+        // prayer tab, scroll position, or focus.
+        var nativeControls=null;
+        function buildNativeControls(){
           var card=document.getElementById('proto-prayer-card')||
                    document.getElementById('prayer-card')||document.body;
           var el=document.getElementById('sakina-native-controls');
@@ -568,51 +566,138 @@ struct WebView: UIViewRepresentable {
             el.className='proto-card';
             if(card===document.body)document.body.appendChild(el);
             else card.parentNode.insertBefore(el,card.nextSibling);}
-          var st=nativeState;
-          var prayers=[['Fajr','الفجر'],['Dhuhr','الظهر'],['Asr','العصر'],
-                       ['Maghrib','المغرب'],['Isha','العشاء']];
-          var html='<h2>الأذان والأذكار</h2>';
-          html+=row('بث الأذان وقت كل صلاة',toggle('adhanMaster',st.adhanMaster));
-          prayers.forEach(function(pr){
-            html+=row('أذان '+pr[1],toggle('adhan-'+pr[0],st.adhan[pr[0]]));});
-          html+=row('تذكيرات مهام اليوم',toggle('todayTasksReminders',st.todayTasksReminders===true));
+          // One-time build of this element; every later snapshot
+          // only updates the keyed fields kept in refs.
+          el.replaceChildren();
+          var refs={root:el,toggles:{},buttons:{}};
+          var title=document.createElement('h2');
+          title.textContent='الأذان والأذكار';
+          el.appendChild(title);
+          function addRow(label){
+            var rowEl=document.createElement('label');
+            rowEl.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:.6rem;padding:.45rem 0;border-bottom:1px solid rgba(128,128,128,.18)';
+            var span=document.createElement('span');
+            span.textContent=label;
+            rowEl.appendChild(span);
+            el.appendChild(rowEl);
+            return rowEl;
+          }
+          function addToggle(key,label){
+            var inp=document.createElement('input');
+            inp.type='checkbox';
+            inp.dataset.native=key;
+            inp.style.cssText='width:1.35rem;height:1.35rem;accent-color:#0b6b4f';
+            inp.addEventListener('change',function(){
+              postNative({type:'nativeSetting',key:key,value:inp.checked});});
+            addRow(label).appendChild(inp);
+            refs.toggles[key]=inp;
+          }
+          addToggle('adhanMaster','بث الأذان وقت كل صلاة');
+          [['Fajr','الفجر'],['Dhuhr','الظهر'],['Asr','العصر'],
+           ['Maghrib','المغرب'],['Isha','العشاء']].forEach(function(pr){
+            addToggle('adhan-'+pr[0],'أذان '+pr[1]);});
+          addToggle('todayTasksReminders','تذكيرات مهام اليوم');
           // Adhkar rows live in Sakina's own adhkar card (web), which
           // syncs adhkar-morning/evening + times to native; duplicating
           // them here showed two adhkar cards.
-          var opts=[[0,'إيقاف'],[15,'كل ١٥ دقيقة'],[30,'كل ٣٠ دقيقة'],[45,'كل ٤٥ دقيقة'],
-                    [60,'كل ساعة'],[90,'كل ساعة ونصف'],[120,'كل ساعتين'],[180,'كل ٣ ساعات']];
           // v235: salawat timing lives in the schedule card only.
-          var voices=[[1,'الصوت الحالي'],[2,'صوت هادئ'],[3,'صوت دافئ'],[4,'صوت عميق']];
-          html+=row('صوت الصلاة على النبي','<select data-native-select="salawatVoice">'+
-            voices.map(function(o){return '<option value="'+o[0]+'"'+
-              ((st.salawatVoice||1)===o[0]?' selected':'')+'>'+o[1]+'</option>';}).join('')+'</select>');
-          html+='<div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem">'+
-            '<button class="proto-chip" data-native-btn="location">📍 '+
-              (st.location?('موقعك: '+escHtml(st.location.city||'محفوظ')):'تحديد موقعي')+'</button>'+
-            '<button class="proto-chip" data-native-btn="testAdhan">تجربة الأذان</button>'+
-            '<button class="proto-chip" data-native-btn="testSalawat">تجربة الصلاة على النبي</button>'+
-
-            '<button class="proto-chip" data-native-btn="testPrePrayer">تجربة تنبيه قبل الصلاة</button></div>'+
-            (st.salawat>0&&st.salawatNext?'<p class="proto-small">التذكير الجاي بالصلاة على النبي الساعة '+
-              new Date(st.salawatNext*1000).toLocaleTimeString('ar-EG',{hour:'numeric',minute:'2-digit',hour12:true})+'</p>':'')+
-            ((st.notifyStatus==='denied'||st.notifyStatus==='soundOff')?'<p class="proto-small" style="color:#b3261e">إشعارات سكينة مقفولة من إعدادات الآيفون، فالأذان والصلاة على النبي مش هيوصلوا. فعّلها من الإعدادات ← الإشعارات ← Sakina.</p>':'')+
-            (st.notifyStatus==='notDetermined'?'<p class="proto-small">فعّل الأذان أو أي تذكير، أو دوس «تجربة الأذان»، عشان الآيفون يطلب إذن الإشعارات.</p>':'');
-          if(el.dataset.sakinaHtml===html)return;
-          el.dataset.sakinaHtml=html;
-          el.innerHTML=html;
-          el.querySelectorAll('[data-native]').forEach(function(inp){
-            inp.addEventListener('change',function(){
-              postNative({type:'nativeSetting',key:inp.dataset.native,value:inp.checked});});});
-          el.querySelectorAll('[data-native-time]').forEach(function(inp){
-            inp.addEventListener('change',function(){
-              postNative({type:'nativeSetting',key:'adhkarTime-'+inp.dataset.nativeTime,value:inp.value});});});
-          el.querySelectorAll('[data-native-select]').forEach(function(inp){
-            inp.addEventListener('change',function(){
-              postNative({type:'nativeSetting',key:inp.dataset.nativeSelect,value:parseInt(inp.value,10)});});});
-          el.querySelectorAll('[data-native-btn]').forEach(function(btn){
+          var sel=document.createElement('select');
+          sel.dataset.nativeSelect='salawatVoice';
+          [[1,'الصوت الحالي'],[2,'صوت هادئ'],[3,'صوت دافئ'],[4,'صوت عميق']]
+            .forEach(function(o){
+              var opt=document.createElement('option');
+              opt.value=String(o[0]);opt.textContent=o[1];
+              sel.appendChild(opt);});
+          sel.addEventListener('change',function(){
+            postNative({type:'nativeSetting',key:'salawatVoice',
+                        value:parseInt(sel.value,10)});});
+          addRow('صوت الصلاة على النبي').appendChild(sel);
+          refs.salawatVoice=sel;
+          var btnRow=document.createElement('div');
+          btnRow.style.cssText='display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem';
+          function addButton(key,label){
+            var btn=document.createElement('button');
+            btn.className='proto-chip';
+            btn.dataset.nativeBtn=key;
+            btn.textContent=label;
             btn.addEventListener('click',function(){
-              if(btn.dataset.nativeBtn==='location')window.__sakinaRequestLocation();
-              else postNative({type:btn.dataset.nativeBtn});});});
+              if(key==='location')window.__sakinaRequestLocation();
+              else postNative({type:key});});
+            btnRow.appendChild(btn);
+            refs.buttons[key]=btn;
+          }
+          addButton('location','📍 تحديد موقعي');
+          addButton('testAdhan','تجربة الأذان');
+          addButton('testSalawat','تجربة الصلاة على النبي');
+          addButton('testPrePrayer','تجربة تنبيه قبل الصلاة');
+          el.appendChild(btnRow);
+          function addNote(color){
+            var note=document.createElement('p');
+            note.className='proto-small';
+            note.hidden=true;
+            if(color)note.style.color=color;
+            el.appendChild(note);
+            return note;
+          }
+          refs.salawatNext=addNote(null);
+          refs.notifyWarn=addNote('#b3261e');
+          refs.notifyHint=addNote(null);
+          // A snapshot that arrived while a field was focused
+          // skipped that field; resync it once focus leaves.
+          el.addEventListener('focusout',function(){
+            setTimeout(function(){
+              if(!el.contains(document.activeElement))
+                renderNativeControls();
+            },0);});
+          nativeControls=refs;
+          return refs;
+        }
+        function setToggle(refs,key,on){
+          var inp=refs.toggles[key];
+          // Never fight the control the user is touching.
+          if(!inp||document.activeElement===inp)return;
+          var v=on===true;
+          if(inp.checked!==v)inp.checked=v;
+        }
+        function setNote(note,text){
+          if(!note)return;
+          if(text){
+            if(note.textContent!==text)note.textContent=text;
+            note.hidden=false;
+          }else note.hidden=true;
+        }
+        function renderNativeControls(){
+          if(!nativeState)return;
+          var refs=nativeControls;
+          if(!refs||!refs.root.isConnected||
+             document.getElementById('sakina-native-controls')!==refs.root)
+            refs=buildNativeControls();
+          var st=nativeState;
+          setToggle(refs,'adhanMaster',st.adhanMaster);
+          ['Fajr','Dhuhr','Asr','Maghrib','Isha'].forEach(function(k){
+            setToggle(refs,'adhan-'+k,st.adhan?st.adhan[k]:false);});
+          setToggle(refs,'todayTasksReminders',
+                    st.todayTasksReminders===true);
+          var sel=refs.salawatVoice;
+          if(sel&&document.activeElement!==sel){
+            var v=String(st.salawatVoice||1);
+            if(sel.value!==v)sel.value=v;
+          }
+          var locBtn=refs.buttons.location;
+          if(locBtn){
+            var label='📍 '+(st.location?
+              ('موقعك: '+(st.location.city||'محفوظ')):'تحديد موقعي');
+            if(locBtn.textContent!==label)locBtn.textContent=label;
+          }
+          setNote(refs.salawatNext,(st.salawat>0&&st.salawatNext)?
+            'التذكير الجاي بالصلاة على النبي الساعة '+
+            new Date(st.salawatNext*1000).toLocaleTimeString('ar-EG',
+              {hour:'numeric',minute:'2-digit',hour12:true}):'');
+          setNote(refs.notifyWarn,
+            (st.notifyStatus==='denied'||st.notifyStatus==='soundOff')?
+            'إشعارات سكينة مقفولة من إعدادات الآيفون، فالأذان والصلاة على النبي مش هيوصلوا. فعّلها من الإعدادات ← الإشعارات ← Sakina.':'');
+          setNote(refs.notifyHint,st.notifyStatus==='notDetermined'?
+            'فعّل الأذان أو أي تذكير، أو دوس «تجربة الأذان»، عشان الآيفون يطلب إذن الإشعارات.':'');
         }
         // Prayer nav icon same visual size as its neighbours.
         var stl=document.createElement('style');
@@ -770,7 +855,14 @@ struct WebView: UIViewRepresentable {
             case "nativeSetting":
                 guard let key = BridgeInput.string(b["key"], max: 64),
                       !key.isEmpty else { return }
-                applyNativeSetting(key: key, value: b["value"])
+                applyNativeSetting(
+                    key: key, value: b["value"],
+                    requestId: validatedRequestId(b["requestId"]))
+                return
+            case "previewAdhan":
+                previewAdhan(
+                    voiceId: BridgeInput.string(b["voiceId"], max: 64),
+                    requestId: validatedRequestId(b["requestId"]))
                 return
             case "getPlaybackState":
                 pushPlaybackState(); return
@@ -1337,8 +1429,9 @@ struct WebView: UIViewRepresentable {
                 "groupDiagnostics": SakinaShared.groupDiagnostics,
                 "prayerMethod": SakinaLocation.prayerMethod,
                 "prayerSchool": SakinaLocation.prayerSchool,
-                // False until the chosen muezzin's .caf is bundled;
-                // the notification then uses the bundled adhan.caf.
+                // False if the chosen muezzin's .caf is not bundled;
+                // scheduling then logs and skips instead of silently
+                // substituting another voice (adhan.caf).
                 "adhanSoundBundled": SakinaNotify.adhanMuezzin.map {
                     SakinaNotify.bundledAdhanVoices.contains($0) } ?? true,
                 "todayTasks": [
@@ -1404,7 +1497,138 @@ struct WebView: UIViewRepresentable {
                 "JSON.stringify(o));}}catch(e){}})()",
                 completionHandler: nil)
         }
-        func applyNativeSetting(key: String, value: Any?) {
+        /// Optional correlation id the page attaches to a
+        /// nativeSetting / previewAdhan request so it can match
+        /// the ack/result to its tap. String or finite number;
+        /// anything else is dropped (ack still sent, id null).
+        private func validatedRequestId(_ v: Any?) -> Any? {
+            if let s = v as? String {
+                return s.count <= 128 ? s : nil
+            }
+            if let n = v as? NSNumber,
+               CFGetTypeID(n as CFTypeRef) != CFBooleanGetTypeID(),
+               n.doubleValue.isFinite {
+                return n
+            }
+            return nil
+        }
+        /// Explicit reply to the page via evaluateJavaScript:
+        /// window.<name>(payload). The payload is JSON-encoded
+        /// twice so no value in it can break out of the JS string
+        /// literal; official origin only, like every native push.
+        private func callPageFunction(_ name: String,
+                                      payload: [String: Any]) {
+            guard let webView, Self.isOfficialPage(webView.url),
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8),
+                  let literalData = try? JSONSerialization.data(
+                      withJSONObject: [json]),
+                  let literal = String(data: literalData,
+                                       encoding: .utf8)
+            else { return }
+            // literal is ["<json>"]; stripping the brackets leaves
+            // a safely quoted JS string literal.
+            let jsString = String(literal.dropFirst().dropLast())
+            webView.evaluateJavaScript(
+                "if (window.\(name)) " +
+                "window.\(name)(JSON.parse(\(jsString)))",
+                completionHandler: nil)
+        }
+        /// Setting ack: the value actually saved (re-read from the
+        /// shared suite by the caller), sent even when the request
+        /// changed nothing — silence used to leave the page
+        /// guessing whether native had accepted its value.
+        private func sendSettingAck(requestId: Any?, key: String,
+                                    value: Any) {
+            callPageFunction("__sakinaSettingAck", payload: [
+                "requestId": requestId ?? NSNull(),
+                "key": key, "value": value])
+        }
+        private func sendSettingError(requestId: Any?, key: String,
+                                      error: String) {
+            callPageFunction("__sakinaSettingAck", payload: [
+                "requestId": requestId ?? NSNull(),
+                "key": key, "error": error])
+        }
+
+        // MARK: Instant adhan preview (previewAdhan capability)
+        //
+        // Plays the bundled adhan-<voiceId>.caf right now with a
+        // retained AVAudioPlayer. Deliberately NOT
+        // PrayerScheduler.testAdhan(): that schedules a
+        // notification 5s out, which is a delivery test, not a
+        // preview, and stacking taps queued notifications.
+        private var previewPlayer: AVAudioPlayer?
+        func stopPreview() {
+            previewPlayer?.stop()
+            previewPlayer = nil
+        }
+        private func previewAdhan(voiceId: String?,
+                                  requestId: Any?) {
+            func reply(status: String, error: String?) {
+                var payload: [String: Any] = [
+                    "voiceId": voiceId ?? "",
+                    "status": status,
+                    "playing": status == "playing",
+                    "ok": status == "playing",
+                ]
+                if let error { payload["error"] = error }
+                if let requestId { payload["requestId"] = requestId }
+                callPageFunction("__sakinaPreviewResult",
+                                 payload: payload)
+            }
+            guard let voiceId,
+                  SakinaNotify.adhanVoices.contains(voiceId)
+            else { reply(status: "error", error: "invalid-voice"); return }
+            guard let url = Bundle.main.url(
+                forResource: "adhan-\(voiceId)", withExtension: "caf")
+            else {
+                NSLog("[Sakina] preview adhan-%@.caf missing from bundle",
+                      voiceId as NSString)
+                reply(status: "error", error: "sound-missing")
+                return
+            }
+            // A new preview replaces the previous one.
+            stopPreview()
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default,
+                                     options: [.duckOthers])
+            try? session.setActive(true)
+            do {
+                let player = try AVAudioPlayer(contentsOf: url)
+                player.delegate = self
+                player.prepareToPlay()
+                previewPlayer = player
+                guard player.play() else {
+                    previewPlayer = nil
+                    reply(status: "error", error: "playback-failed")
+                    return
+                }
+            } catch {
+                previewPlayer = nil
+                reply(status: "error", error: "playback-failed")
+                return
+            }
+            reply(status: "playing", error: nil)
+        }
+        func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer,
+                                         successfully flag: Bool) {
+            if previewPlayer === player { previewPlayer = nil }
+            // Un-duck other audio, unless native recitation is
+            // live under this session.
+            if !SakinaState.isPlaying {
+                try? AVAudioSession.sharedInstance().setActive(
+                    false, options: [.notifyOthersOnDeactivation])
+            }
+        }
+        func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer,
+                                            error: Error?) {
+            if previewPlayer === player { previewPlayer = nil }
+        }
+
+        func applyNativeSetting(key: String, value: Any?,
+                                requestId: Any? = nil) {
             // Permission is requested only when this call *changes* a
             // reminder from off to on — an explicit user enable. The
             // page re-syncs identical settings on every load; that
@@ -1418,9 +1642,47 @@ struct WebView: UIViewRepresentable {
                 }
                 SakinaNotify.adhanMaster = on
             case "adhanMuezzin":
-                let muezzin = BridgeInput.string(value, max: 64)
-                if SakinaNotify.adhanMuezzin == muezzin { return }
-                SakinaNotify.adhanMuezzin = muezzin
+                // Single owner: native validates the voice against
+                // the 13 bundled ids, saves it to the shared suite,
+                // re-reads it, and acks the saved value even when
+                // unchanged. An invalid id is rejected with an
+                // error ack and the saved voice is left alone
+                // (the old path silently cleared it). Empty/null
+                // is an explicit clear.
+                let requested: String?
+                if let value, !(value is NSNull) {
+                    guard let raw = BridgeInput.string(value, max: 64),
+                          raw.isEmpty
+                            || SakinaNotify.adhanVoices.contains(raw)
+                    else {
+                        sendSettingError(requestId: requestId, key: key,
+                                         error: "invalid-voice")
+                        return
+                    }
+                    requested = raw.isEmpty ? nil : raw
+                } else {
+                    requested = nil
+                }
+                if let requested,
+                   Bundle.main.url(forResource: "adhan-\(requested)",
+                                   withExtension: "caf") == nil {
+                    // Valid id, missing clip: refuse rather than
+                    // save a voice notifications cannot play (and
+                    // never fall back to another muezzin silently).
+                    NSLog("[Sakina] adhan-%@.caf missing from bundle; "
+                          + "keeping saved voice %@",
+                          requested as NSString,
+                          (SakinaNotify.adhanMuezzin ?? "none")
+                              as NSString)
+                    sendSettingError(requestId: requestId, key: key,
+                                     error: "sound-missing")
+                    return
+                }
+                let changed = SakinaNotify.adhanMuezzin != requested
+                SakinaNotify.adhanMuezzin = requested
+                sendSettingAck(requestId: requestId, key: key,
+                               value: SakinaNotify.adhanMuezzin ?? "")
+                if !changed { return }
             case "adhkar-morning", "adhkar-evening":
                 guard let on = BridgeInput.bool(value) else { return }
                 let kind = key.hasSuffix("morning") ? "morning" : "evening"
@@ -1460,12 +1722,22 @@ struct WebView: UIViewRepresentable {
                 // calculation overwrite the shared PrayerContext.
                 return
             case "todayTasksReminders":
-                guard let on = BridgeInput.bool(value) else { return }
-                if SakinaNotify.todayTasksReminders == on { return }
-                if on, !SakinaNotify.todayTasksReminders {
+                // Same ack model as adhanMuezzin: validate, save
+                // to the shared suite, re-read, ack the saved
+                // value even when unchanged; reject non-booleans.
+                guard let on = BridgeInput.bool(value) else {
+                    sendSettingError(requestId: requestId, key: key,
+                                     error: "invalid-boolean")
+                    return
+                }
+                let changed = SakinaNotify.todayTasksReminders != on
+                if on, changed {
                     needsAuthorization = true
                 }
                 SakinaNotify.todayTasksReminders = on
+                sendSettingAck(requestId: requestId, key: key,
+                               value: SakinaNotify.todayTasksReminders)
+                if !changed { return }
             case "todayTasksDone":
                 // Legacy page sync: union only — a page load must
                 // never erase a widget/notification check.
