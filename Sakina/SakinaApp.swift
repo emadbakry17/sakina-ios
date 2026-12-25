@@ -465,7 +465,7 @@ struct WebView: UIViewRepresentable {
               var t=j&&j.data&&j.data.timings;if(!t)return;
               var names=[['Fajr','الفجر'],['Sunrise','الشروق'],['Dhuhr','الظهر'],
                          ['Asr','العصر'],['Maghrib','المغرب'],['Isha','العشاء']];
-              function fmt12(v){var m=String(v||'').match(/(\d{1,2}):(\d{2})/);
+              function fmt12(v){var m=String(v||'').match(/(\\d{1,2}):(\\d{2})/);
                 if(!m)return String(v||'');var h=+m[1]%24;
                 return (h%12||12)+':'+m[2]+' '+(h>=12?'م':'ص');}
               var rows=names.map(function(n){
