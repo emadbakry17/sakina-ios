@@ -43,6 +43,24 @@ final class DhikrSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
         player?.delegate = self
         player?.play()
     }
+    /// In-page scheduled salawat plays the chosen voice file.
+    func playSalawat() {
+        guard let url = Bundle.main.url(
+            forResource: SakinaNotify.salawatSoundName,
+            withExtension: nil) else { return }
+        let session = AVAudioSession.sharedInstance()
+        if savedSession == nil {
+            savedSession = (session.category, session.mode,
+                            session.categoryOptions)
+        }
+        try? session.setCategory(.playback, mode: .spokenAudio,
+                                 options: [.duckOthers])
+        try? session.setActive(true)
+        synth.stopSpeaking(at: .immediate)
+        player = try? AVAudioPlayer(contentsOf: url)
+        player?.delegate = self
+        player?.play()
+    }
     func speak(_ text: String) {
         let t = String(text.trimmingCharacters(
             in: .whitespacesAndNewlines).prefix(1000))
@@ -856,9 +874,11 @@ struct WebView: UIViewRepresentable {
         /// The page's one prayer request: it sends its pick
         /// (manual city / gps / unset + method/school/pre), native
         /// stores the single PrayerContext and replies with the same
-        /// timings the widget and notifications will use. Guarded by
-        /// hasSharedContainer: without the App Group there is no
-        /// shared context to promise (fail "group").
+        /// timings the widget and notifications will use. No longer
+        /// gated on the App Group (1.2.6): update() also writes the
+        /// dual defaults + pasteboard sync channel, and
+        /// PrayerContext.current falls back to loc-*/Rafha, so the
+        /// widget fetches its own times either way.
         private func prayerRequest(_ b: [String: Any]) {
             guard let requestID = b["requestID"] as? String,
                   requestID.count <= 20,
@@ -873,9 +893,6 @@ struct WebView: UIViewRepresentable {
             func fail(_ reason: String) {
                 callOfficialPage("__sakinaSharedPrayer", value: [
                     "requestID": requestID, "reason": reason])
-            }
-            guard SakinaShared.hasSharedContainer else {
-                fail("group"); return
             }
             let preRaw = BridgeInput.int(settings["pre"], in: 0...30) ?? 0
             let pre = SakinaNotify.prePrayerChoices.contains(preRaw)
@@ -1294,6 +1311,12 @@ struct WebView: UIViewRepresentable {
         func pushNativeState() {
             nativeStateGeneration += 1
             let generation = nativeStateGeneration
+            // Alternate sync channel (1.2.6): every push republishes
+            // tasks + prayer context to the named pasteboard, so
+            // the widget timeline merges the newest state even when
+            // the App Group does not open in its process. Identical
+            // re-publishes write nothing.
+            SakinaPasteboardSync.publishCurrent()
             let tasks = SakinaTodayTasks.load()
             var state: [String: Any] = [
                 "adhanMaster": SakinaNotify.adhanMaster,
@@ -1307,6 +1330,7 @@ struct WebView: UIViewRepresentable {
                 "salawat": SakinaNotify.salawatInterval,
                 "salawatVoice": SakinaNotify.salawatVoice,
                 "customAdhkar": SakinaNotify.customAdhkarJSON,
+                "adhkarSchedule": SakinaNotify.adhkarScheduleJSON,
                 "prePrayerMinutes": SakinaNotify.prePrayerMinutes,
                 "todayTasksReminders": SakinaNotify.todayTasksReminders,
                 "groupDiagnostics": SakinaShared.groupDiagnostics,
@@ -1527,6 +1551,26 @@ struct WebView: UIViewRepresentable {
                         PrayerScheduler.scheduleAllKeepingCategories()
                     }
                 }
+                return
+            case "adhkarSchedule":
+                guard let json = BridgeInput.string(value, max: 2000),
+                      let data = json.data(using: .utf8),
+                      let sched = try? JSONDecoder().decode(
+                        SakinaNotify.AdhkarSchedule.self, from: data)
+                else { return }
+                if sched == SakinaNotify.adhkarSchedule { return }
+                let wasEnabled = SakinaNotify.adhkarSchedule.anyEnabled
+                SakinaNotify.adhkarSchedule = sched
+                if sched.anyEnabled, !wasEnabled {
+                    PrayerScheduler.requestAuthorization { _ in
+                        PrayerScheduler.scheduleAllKeepingCategories()
+                    }
+                } else {
+                    PrayerScheduler.scheduleAllKeepingCategories()
+                }
+                return
+            case "playSalawat":
+                DhikrSpeaker.shared.playSalawat()
                 return
             case "playPresetDhikr":
                 DhikrSpeaker.shared.playPreset(

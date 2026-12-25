@@ -82,12 +82,14 @@ enum SakinaShared {
     /// survive app close/relaunch and a temporarily unreachable group;
     /// they only reset on uninstall, like every native app.
     static let defaults = SakinaDefaults(suiteName: appGroup)
-    /// The prayer context lives ONLY in the real App Group suite
-    /// (never the dual-write local fallback): app, widget and
-    /// notifications must read one and the same context, and a
-    /// context only this process can see would split the times.
-    /// hasSharedContainer is the guard the bridge checks before
-    /// accepting a shared-prayer request (fail "group").
+    /// The prayer context is written to the real App Group suite
+    /// AND the dual-write defaults (1.2.6): with AltStore signing
+    /// the group may not open in the widget at all, and a context
+    /// only the app process can see left the widget with no times.
+    /// PrayerContext.current falls back shared -> dual ->
+    /// pasteboard sync -> saved loc-* -> Rafha default, so the
+    /// widget always has a context to fetch its own times with.
+    /// hasSharedContainer is diagnostics only now, not a gate.
     static var hasSharedContainer: Bool { sharedPrayerDefaults != nil }
     static let sharedPrayerDefaults: UserDefaults? = {
         guard FileManager.default.containerURL(
@@ -279,7 +281,9 @@ final class SakinaDefaults: @unchecked Sendable {
         "pre-prayer-minutes", "prayer-lat", "prayer-lng", "prayer-city",
         "today-tasks-reminders", "today-tasks-done", "today-tasks-state",
         "smart-wird", "critical-alerts-enabled", "salawat-scheduled-audible", "custom-adhkar",
+        "adhkar-schedule",
         "prayer-method", "prayer-school",
+        "prayer-context-v3", "prayer-context-updatedAt",
         "queue", "index", "position", "isPlaying", "duration",
         "updatedAt", "repeatOne", "nativeActive"]
     /// A value is storable only if every number inside it is finite
@@ -569,16 +573,23 @@ enum SakinaLocation {
     }
     /// Method/school come from the one PrayerContext (defaults only
     /// until the page first syncs a context).
-    static var prayerMethod: Int { PrayerContext.current?.method ?? 4 }
-    static var prayerSchool: Int { PrayerContext.current?.school ?? 0 }
+    static var prayerMethod: Int { PrayerContext.current.method }
+    static var prayerSchool: Int { PrayerContext.current.school }
 }
 
 /// One selected location and one stored context for the app, widgets
 /// and notifications (1.2.4): the page picks manual/gps/unset, native
-/// stores exactly that context in the App Group, and every surface —
-/// in-app card (via the sharedPrayer reply), widget timelines and
+/// stores exactly that context, and every surface — in-app card
+/// (via the sharedPrayer reply), widget timelines and
 /// adhan/pre-prayer notifications — computes from it and its zone.
-/// No context = no invented fallback times anywhere.
+/// 1.2.6, no-App-Group survival: `current` is a fallback chain
+/// (shared suite -> dual defaults / pasteboard sync, newest stamp
+/// wins -> saved loc-* -> Rafha default) and is never nil, so the
+/// widget always fetches real times from the network itself even
+/// when the App Group container does not open in its process.
+/// The Rafha default is a real place with real fetched times, not
+/// invented sample times; it only shows until the app first syncs
+/// the user's own pick (manual/gps) through any channel.
 struct PrayerContext: Codable, Equatable {
     let source: String
     let latitude: Double
@@ -591,7 +602,7 @@ struct PrayerContext: Codable, Equatable {
     static func make(source: String, latitude: Double, longitude: Double,
                      city: String, zone: String, method: Int,
                      school: Int) -> PrayerContext? {
-        guard ["manual", "gps"].contains(source),
+        guard ["manual", "gps", "default"].contains(source),
               latitude.isFinite, longitude.isFinite,
               (-90...90).contains(latitude),
               (-180...180).contains(longitude),
@@ -607,28 +618,169 @@ struct PrayerContext: Codable, Equatable {
             city: String(city.prefix(100)), zone: zone,
             method: method, school: school)
     }
-    static var current: PrayerContext? {
-        guard let d = SakinaShared.sharedPrayerDefaults?
-            .data(forKey: "prayer-context-v3") else { return nil }
-        return try? JSONDecoder().decode(PrayerContext.self, from: d)
+    /// Re-validate a decoded context: storage/pasteboard content is
+    /// untrusted (another process, an older build, corruption).
+    static func validated(_ c: PrayerContext?) -> PrayerContext? {
+        guard let c else { return nil }
+        return make(source: c.source, latitude: c.latitude,
+                    longitude: c.longitude, city: c.city, zone: c.zone,
+                    method: c.method, school: c.school)
+    }
+    private static func stored(
+        in store: UserDefaults?) -> (PrayerContext, Double)? {
+        guard let store,
+              let data = store.data(forKey: "prayer-context-v3"),
+              let decoded = try? JSONDecoder()
+                .decode(PrayerContext.self, from: data),
+              let context = validated(decoded) else { return nil }
+        let stamp = (store.object(forKey: "prayer-context-updatedAt")
+            as? NSNumber)?.doubleValue ?? 0
+        return (context, stamp.isFinite ? stamp : 0)
+    }
+    /// The explicit stored context (shared suite, then dual
+    /// defaults, then the pasteboard sync channel), newest stamp
+    /// wins; ties keep that order. Nil only when nothing was ever
+    /// stored, or a newer clear() arrived over the pasteboard.
+    static var explicit: (context: PrayerContext, updatedAt: Double)? {
+        var candidates: [(PrayerContext, Double, Int)] = []
+        if let s = stored(in: SakinaShared.sharedPrayerDefaults) {
+            candidates.append((s.0, s.1, 0))
+        }
+        // Dual defaults: suite + this process's standard defaults.
+        // In the app that is the app's own store; in the widget it
+        // is the extension's, which only the pasteboard merge and
+        // its own writes can fill — hence the channel below.
+        if let data = SakinaShared.defaults
+            .data(forKey: "prayer-context-v3"),
+           let decoded = try? JSONDecoder()
+            .decode(PrayerContext.self, from: data),
+           let context = validated(decoded) {
+            let stamp = SakinaShared.defaults
+                .double(forKey: "prayer-context-updatedAt")
+            candidates.append((context, stamp.isFinite ? stamp : 0, 1))
+        }
+        var clearedAt: Double = 0
+        if let env = SakinaPasteboardSync.read() {
+            if let context = validated(env.context) {
+                candidates.append((context, env.contextUpdatedAt, 2))
+            } else {
+                clearedAt = env.contextUpdatedAt
+            }
+        }
+        let best = candidates.sorted {
+            $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2
+        }.first
+        guard let best, best.1 >= clearedAt else { return nil }
+        return (best.0, best.1)
+    }
+    /// Context built from the saved native location fix (loc-*),
+    /// for when no explicit context reached this process.
+    static var fromSavedLocation: PrayerContext? {
+        guard let coordinate = SakinaLocation.coordinate else {
+            return nil
+        }
+        let zone = SakinaLocation.timeZoneID.flatMap {
+            TimeZone(identifier: $0) != nil ? $0 : nil
+        } ?? TimeZone.current.identifier
+        // integer(forKey:) clamps; a corrupt huge stored number
+        // must never reach Int() directly. Absent = defaults 4/0;
+        // present-but-invalid makes make() reject to the Rafha
+        // fallback rather than silently changing the method.
+        let d = SakinaShared.defaults
+        let method = d.object(forKey: "prayer-method") == nil
+            ? 4 : d.integer(forKey: "prayer-method")
+        let school = d.object(forKey: "prayer-school") == nil
+            ? 0 : d.integer(forKey: "prayer-school")
+        return make(source: "gps", latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    city: SakinaLocation.city ?? "موقعي الحالي",
+                    zone: zone, method: method, school: school)
+    }
+    /// Last-resort context: Rafha (the owner's city), Umm al-Qura
+    /// method, Shafi'i school. Real fetched times, never samples.
+    static let fallback = PrayerContext(
+        source: "default", latitude: 29.6333, longitude: 43.5167,
+        city: "رفحاء", zone: "Asia/Riyadh", method: 4, school: 0)
+    /// Never nil (1.2.6): shared -> dual/pasteboard -> loc-* ->
+    /// Rafha default. Every surface can always compute/fetch.
+    static var current: PrayerContext {
+        explicit?.context ?? fromSavedLocation ?? fallback
+    }
+    /// Current context with the stamp a sync publish should carry:
+    /// the explicit stamp, the location-fix time for a loc-derived
+    /// context, or 0 for the Rafha default (anything real beats it).
+    static var currentWithStamp: (context: PrayerContext, updatedAt: Double) {
+        if let explicit { return explicit }
+        if let loc = fromSavedLocation {
+            let fix = SakinaShared.defaults.double(forKey: "loc-updatedAt")
+            return (loc, fix.isFinite && fix > 0 ? fix * 1000 : 0)
+        }
+        return (fallback, 0)
     }
     /// Returns true when the stored context actually changed.
+    /// Writes the shared suite AND the dual defaults, stamps both,
+    /// and publishes to the pasteboard sync channel, so the widget
+    /// sees the pick even with no working App Group.
     static func update(_ value: PrayerContext?) -> Bool {
         // A failed request must never erase a valid stored context;
         // only explicit clear() (user unset) removes it (1.2.5).
-        guard let value else { return false }
-        guard let store = SakinaShared.sharedPrayerDefaults,
-              current != value else { return false }
+        guard let value, let value = validated(value) else { return false }
+        if let existing = explicit, existing.context == value {
+            // Same pick already known (maybe only via pasteboard
+            // after a reinstall): backfill the local stores with
+            // the existing stamp, but report no change so callers
+            // do not reload/reschedule on every page request.
+            if let data = try? JSONEncoder().encode(value) {
+                if let store = SakinaShared.sharedPrayerDefaults,
+                   stored(in: store)?.0 != value {
+                    store.set(data, forKey: "prayer-context-v3")
+                    store.set(existing.updatedAt,
+                              forKey: "prayer-context-updatedAt")
+                }
+                if SakinaShared.defaults
+                    .data(forKey: "prayer-context-v3") == nil {
+                    SakinaShared.defaults.set(
+                        data, forKey: "prayer-context-v3")
+                    SakinaShared.defaults.set(
+                        existing.updatedAt,
+                        forKey: "prayer-context-updatedAt")
+                }
+            }
+            return false
+        }
         guard let data = try? JSONEncoder().encode(value)
         else { return false }
-        store.set(data, forKey: "prayer-context-v3")
-        store.synchronize()
+        let stamp = Date().timeIntervalSince1970 * 1000
+        if let store = SakinaShared.sharedPrayerDefaults {
+            store.set(data, forKey: "prayer-context-v3")
+            store.set(stamp, forKey: "prayer-context-updatedAt")
+            store.synchronize()
+        }
+        SakinaShared.defaults.set(data, forKey: "prayer-context-v3")
+        SakinaShared.defaults.set(stamp,
+                                  forKey: "prayer-context-updatedAt")
+        SakinaShared.defaults.synchronize()
+        SakinaPasteboardSync.publish(tasks: SakinaTodayTasks.load(),
+                                     context: value,
+                                     contextUpdatedAt: stamp)
         return true
     }
     static func clear() {
-        SakinaShared.sharedPrayerDefaults?
-            .removeObject(forKey: "prayer-context-v3")
-        SakinaShared.sharedPrayerDefaults?.synchronize()
+        if let store = SakinaShared.sharedPrayerDefaults {
+            store.removeObject(forKey: "prayer-context-v3")
+            store.removeObject(forKey: "prayer-context-updatedAt")
+            store.synchronize()
+        }
+        SakinaShared.defaults.removeObject(forKey: "prayer-context-v3")
+        SakinaShared.defaults.removeObject(
+            forKey: "prayer-context-updatedAt")
+        SakinaShared.defaults.synchronize()
+        // Publish the clear with a fresh stamp so a widget holding
+        // the old context in its own defaults drops it too; its
+        // chain then falls to loc-*/Rafha like everywhere else.
+        SakinaPasteboardSync.publish(
+            tasks: SakinaTodayTasks.load(), context: nil,
+            contextUpdatedAt: Date().timeIntervalSince1970 * 1000)
     }
     var calendar: Calendar {
         var c = Calendar(identifier: .gregorian)
@@ -666,6 +818,122 @@ struct PrayerContext: Codable, Equatable {
             .init(name: "timezonestring", value: zone),
         ]
         return c.url
+    }
+}
+
+/// Alternate app<->widget sync channel for when the App Group does
+/// not open (AltStore signing, 1.2.6): a named UIPasteboard private
+/// to Sakina carrying today's-tasks state + the prayer context.
+/// The app publishes on every pushNativeState, every tasks save
+/// (page sync, notification «تم», widget task button) and every
+/// context update/clear; the widget reads it in its timelines and
+/// merges by updatedAt, newest wins. Every publish also merges
+/// field-wise against the existing envelope, so a stale writer can
+/// never overwrite a newer tasks state or context.
+///
+/// Honest limits: a named pasteboard is system-wide storage — any
+/// app that knew the exact name could read it (tasks checks + the
+/// prayer city/coords), and iOS may refuse pasteboard access from
+/// the widget extension on some versions. Both are why this is a
+/// fallback channel only: the App Group / dual defaults remain the
+/// primary store, and if the channel fails everything keeps
+/// working from those exactly as before.
+enum SakinaPasteboardSync {
+    static let pasteboardName = UIPasteboard.Name(
+        rawValue: "org.neocities.alsakina.sakina.sync.v1")
+    static let dataType = "org.neocities.alsakina.sakina.sync"
+    struct Envelope: Codable {
+        var version: Int = 1
+        /// Envelope write time, ms since epoch.
+        var updatedAt: Double
+        var tasks: SakinaTodayTasks
+        var context: PrayerContext?
+        /// When `context` was stored/cleared, ms since epoch.
+        var contextUpdatedAt: Double
+    }
+    private static let lock = NSLock()
+    private static var cached: Envelope?
+    private static var cachedAt = Date.distantPast
+    private static var lastPublished: Envelope?
+
+    /// Read the channel (2s in-process cache: PrayerContext.current
+    /// and tasks load() consult it often). Nil = channel empty or
+    /// unavailable; callers fall back to their existing storage.
+    static func read(force: Bool = false) -> Envelope? {
+        lock.lock()
+        if !force, Date().timeIntervalSince(cachedAt) < 2 {
+            let hit = cached; lock.unlock(); return hit
+        }
+        lock.unlock()
+        var envelope: Envelope?
+        if let board = UIPasteboard(name: pasteboardName, create: false),
+           let data = board.data(forPasteboardType: dataType),
+           data.count <= 65_536,
+           let decoded = try? JSONDecoder().decode(Envelope.self,
+                                                   from: data),
+           decoded.version == 1,
+           decoded.updatedAt.isFinite,
+           decoded.contextUpdatedAt.isFinite,
+           decoded.tasks.updatedAt.isFinite {
+            envelope = decoded
+            envelope?.tasks = decoded.tasks.sanitized()
+            envelope?.context = PrayerContext.validated(decoded.context)
+        }
+        lock.lock(); cached = envelope; cachedAt = Date(); lock.unlock()
+        return envelope
+    }
+
+    /// Publish tasks + context, merging against the existing
+    /// envelope so the newest field always survives. Identical
+    /// re-publishes (pushNativeState fires often) write nothing.
+    static func publish(tasks: SakinaTodayTasks,
+                        context: PrayerContext?,
+                        contextUpdatedAt: Double) {
+        var mergedTasks = tasks.sanitized()
+        var mergedContext = PrayerContext.validated(context)
+        var mergedContextAt = contextUpdatedAt
+        if let existing = read(force: true) {
+            if existing.tasks.date == mergedTasks.date,
+               existing.tasks.updatedAt > mergedTasks.updatedAt {
+                mergedTasks = existing.tasks
+            }
+            if existing.contextUpdatedAt > mergedContextAt {
+                mergedContext = existing.context
+                mergedContextAt = existing.contextUpdatedAt
+            }
+        }
+        // Skip only when the channel already holds exactly this;
+        // a per-process memory alone would never refill a channel
+        // that was cleared outside the app.
+        if let existing = read(force: true),
+           existing.tasks == mergedTasks,
+           existing.context == mergedContext,
+           existing.contextUpdatedAt == mergedContextAt {
+            lock.lock(); lastPublished = existing; lock.unlock()
+            return
+        }
+        let envelope = Envelope(
+            updatedAt: Date().timeIntervalSince1970 * 1000,
+            tasks: mergedTasks, context: mergedContext,
+            contextUpdatedAt: mergedContextAt)
+        guard let data = try? JSONEncoder().encode(envelope),
+              data.count <= 65_536,
+              let board = UIPasteboard(name: pasteboardName,
+                                       create: true)
+        else { return }
+        board.isPersistent = true
+        board.setData(data, forPasteboardType: dataType)
+        lock.lock()
+        cached = envelope; cachedAt = Date(); lastPublished = envelope
+        lock.unlock()
+    }
+
+    /// Publish whatever this process currently holds (app push).
+    static func publishCurrent() {
+        let current = PrayerContext.currentWithStamp
+        publish(tasks: SakinaTodayTasks.load(),
+                context: current.context,
+                contextUpdatedAt: current.updatedAt)
     }
 }
 
@@ -1396,6 +1664,104 @@ enum SakinaNotify {
         else { return }
         customAdhkar = list
     }
+
+    // MARK: Adhkar/salawat schedule (v231)
+    /// Separate start/end/interval per kind, user-tuned in the
+    /// adhkar tab. When a kind's schedule is enabled it replaces
+    /// that kind's plain repeating interval: events land inside
+    /// the window only, and a salawat on the same minute as a
+    /// dhikr shifts one minute later.
+    struct ScheduleWindow: Codable, Equatable {
+        var enabled: Bool
+        var start: String
+        var end: String
+        var interval: Int
+    }
+    struct AdhkarSchedule: Codable, Equatable {
+        var adhkar: ScheduleWindow
+        var salawat: ScheduleWindow
+        static let `default` = AdhkarSchedule(
+            adhkar: .init(enabled: false, start: "06:00",
+                          end: "22:00", interval: 60),
+            salawat: .init(enabled: false, start: "06:30",
+                           end: "22:30", interval: 60))
+        var anyEnabled: Bool { adhkar.enabled || salawat.enabled }
+    }
+    static func validClock(_ v: String) -> Bool {
+        let p = v.split(separator: ":").compactMap { Int($0) }
+        return p.count == 2 && (0...23).contains(p[0])
+            && (0...59).contains(p[1]) && v.count == 5
+    }
+    static var adhkarSchedule: AdhkarSchedule {
+        get {
+            guard let data = d.data(forKey: "adhkar-schedule"),
+                  let raw = try? JSONDecoder()
+                    .decode(AdhkarSchedule.self, from: data)
+            else { return .default }
+            func clean(_ w: ScheduleWindow,
+                       _ fb: ScheduleWindow) -> ScheduleWindow {
+                ScheduleWindow(
+                    enabled: w.enabled,
+                    start: validClock(w.start) ? w.start : fb.start,
+                    end: validClock(w.end) ? w.end : fb.end,
+                    interval: customDhikrChoices.contains(w.interval)
+                        ? w.interval : fb.interval)
+            }
+            return AdhkarSchedule(
+                adhkar: clean(raw.adhkar, AdhkarSchedule.default.adhkar),
+                salawat: clean(raw.salawat,
+                               AdhkarSchedule.default.salawat))
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                d.set(data, forKey: "adhkar-schedule")
+            }
+            d.synchronize()
+        }
+    }
+    static var adhkarScheduleJSON: String {
+        guard let data = try? JSONEncoder().encode(adhkarSchedule),
+              let str = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return str
+    }
+    /// One day's scheduled minutes per kind, conflict-shifted.
+    /// Adhkar labels rotate through the enabled custom adhkar.
+    static func scheduleEvents()
+        -> [(minute: Int, kind: String, dhikr: CustomDhikr?)] {
+        let st = adhkarSchedule
+        func minutes(_ t: String) -> Int {
+            let p = t.split(separator: ":").compactMap { Int($0) }
+            return p.count == 2 ? p[0] * 60 + p[1] : 0
+        }
+        var out: [(Int, String, CustomDhikr?)] = []
+        let list = customAdhkar.filter(\.enabled)
+        var i = 0
+        func series(_ kind: String, _ w: ScheduleWindow) {
+            guard w.enabled else { return }
+            var end = minutes(w.end)
+            let start = minutes(w.start)
+            if end < start { end += 1440 }
+            var m = start
+            while m <= end {
+                var dhikr: CustomDhikr? = nil
+                if kind == "adhkar", !list.isEmpty {
+                    dhikr = list[i % list.count]; i += 1
+                }
+                out.append((m % 1440, kind, dhikr))
+                m += w.interval
+            }
+        }
+        series("adhkar", st.adhkar)
+        series("salawat", st.salawat)
+        let taken = Set(out.filter { $0.1 == "adhkar" }.map(\.0))
+        out = out.map { ev in
+            ev.1 == "salawat" && taken.contains(ev.0)
+                ? ((ev.0 + 1) % 1440, ev.1, ev.2) : ev
+        }
+        return out.sorted { $0.0 < $1.0 }
+            .map { (minute: $0.0, kind: $0.1, dhikr: $0.2) }
+    }
 }
 
 
@@ -1430,11 +1796,25 @@ struct SakinaTodayTasks: Codable, Equatable {
     /// tomorrow (widget timeline past midnight) yields a fresh day.
     static func load(for date: Date = Date()) -> SakinaTodayTasks {
         let wanted = dateKey(date)
+        var local: SakinaTodayTasks?
         if let data = SakinaShared.defaults.data(forKey: "today-tasks-state"),
            let saved = try? JSONDecoder().decode(SakinaTodayTasks.self, from: data),
            saved.date == wanted {
-            return saved.sanitized()
+            local = saved.sanitized()
         }
+        // Pasteboard sync channel (1.2.6): a widget-button check
+        // made while the App Group was unreachable lands here.
+        // Newest updatedAt wins; the winner is persisted locally
+        // (without re-publishing) so later loads are stable even
+        // if the channel later fails. Channel failure = local.
+        if let remote = SakinaPasteboardSync.read()?.tasks,
+           remote.date == wanted,
+           remote.updatedAt > (local?.updatedAt ?? -1) {
+            let clean = remote.sanitized()
+            if wanted == dateKey() { clean.persist() }
+            return clean
+        }
+        if let local { return local }
         // Legacy page sync "yyyy-MM-dd|key,key" from before this model.
         let parts = SakinaNotify.todayTasksDone.split(separator: "|", maxSplits: 1)
         if parts.count == 2, String(parts[0]) == wanted {
@@ -1455,13 +1835,29 @@ struct SakinaTodayTasks: Codable, Equatable {
         copy.done = SakinaTodayTasks.allKeys.filter { copy.done.contains($0) }
         return copy
     }
-    func save() {
+    /// Persist to the existing storage only (dual defaults +
+    /// legacy string). Used when adopting a pasteboard state, so
+    /// adoption never re-publishes and overwrites the channel.
+    func persist() {
         let clean = sanitized()
         SakinaShared.defaults.set(try? JSONEncoder().encode(clean),
                                   forKey: "today-tasks-state")
         // Keep the legacy string in step for older page builds.
         SakinaNotify.todayTasksDone = clean.date + "|" + clean.done.joined(separator: ",")
         SakinaShared.defaults.synchronize()
+    }
+    /// Persist + publish to the pasteboard sync channel with the
+    /// current prayer context, so the widget timeline sees this
+    /// check (and the context) even with no working App Group.
+    /// Covers page sync, notification «تم» and the widget task
+    /// button, which all funnel through save().
+    func save() {
+        let clean = sanitized()
+        clean.persist()
+        let current = PrayerContext.currentWithStamp
+        SakinaPasteboardSync.publish(tasks: clean,
+                                     context: current.context,
+                                     contextUpdatedAt: current.updatedAt)
     }
     private static func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
 
@@ -1751,10 +2147,14 @@ enum PrayerScheduler {
             * ((SakinaNotify.adhanMaster ? 1 : 0) + (preMinutes > 0 ? 1 : 0))
         let tasksPerDay = SakinaNotify.todayTasksReminders
             ? 2 + (SakinaNotify.smartWirdRemind ? 1 : 0) : 0
+        let sched = SakinaNotify.adhkarSchedule
         let fixed = ["morning", "evening"]
             .filter { SakinaNotify.adhkarOn($0) }.count
-            + (SakinaNotify.salawatInterval > 0 ? 1 : 0)
-            + SakinaNotify.customAdhkar.filter(\.enabled).count
+            + (sched.salawat.enabled ? 0
+               : (SakinaNotify.salawatInterval > 0 ? 1 : 0))
+            + (sched.adhkar.enabled ? 0
+               : SakinaNotify.customAdhkar.filter(\.enabled).count)
+            + (sched.anyEnabled ? PrayerScheduler.scheduleSlots : 0)
         var remaining = max(0, 62 - fixed) // 64 cap − test − horizon-warning slots
         let basePrayerDays = preMinutes > 0 ? 5 : 7
         let baseTaskDays = 3
@@ -1811,26 +2211,29 @@ enum PrayerScheduler {
             // cannot accumulate across days / version changes. Future
             // dated requests stay: a failed fetch must not cancel them.
             let todayKey = SakinaTodayTasks.dateKey()
+            // Never nil since 1.2.6 (fallback chain ends at Rafha),
+            // so adhan scheduling always has a real context.
             let prayerContext = PrayerContext.current
             let prayerNow = Date()
-            let prayerToday = prayerContext?.civilDate(prayerNow)
-                ?? todayKey
+            let prayerToday = prayerContext.civilDate(prayerNow)
             let previousContextKey = SakinaShared.sharedPrayerDefaults?
                 .string(forKey: "prayer-schedule-context-v3")
-            let prayerChanged = previousContextKey != prayerContext?.key
-            if prayerChanged || prayerContext == nil {
+                ?? SakinaShared.defaults
+                    .string(forKey: "prayer-schedule-context-v3")
+            let prayerChanged = previousContextKey != prayerContext.key
+            if prayerChanged {
                 center.removePendingNotificationRequests(
                     withIdentifiers: ids.filter {
                         $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
                     })
-                let store = SakinaShared.sharedPrayerDefaults
-                if let key = prayerContext?.key {
-                    store?.set(key, forKey: "prayer-schedule-context-v3")
-                } else {
-                    store?.removeObject(
-                        forKey: "prayer-schedule-context-v3")
+                if let store = SakinaShared.sharedPrayerDefaults {
+                    store.set(prayerContext.key,
+                              forKey: "prayer-schedule-context-v3")
+                    store.synchronize()
                 }
-                store?.synchronize()
+                SakinaShared.defaults.set(
+                    prayerContext.key,
+                    forKey: "prayer-schedule-context-v3")
             }
             center.removePendingNotificationRequests(withIdentifiers: ids.filter { id in
                 guard id.hasPrefix("prayer-") || id.hasPrefix("task-"),
@@ -1853,7 +2256,15 @@ enum PrayerScheduler {
             center.removePendingNotificationRequests(
                 withIdentifiers: ["adhkar-morning", "adhkar-evening"])
             scheduleAdhkar(center)
-            scheduleCustomAdhkar(center, pending: pending)
+            let sched = SakinaNotify.adhkarSchedule
+            if sched.adhkar.enabled {
+                center.removePendingNotificationRequests(
+                    withIdentifiers: ids.filter {
+                        $0.hasPrefix("custom-dhikr-")
+                            && !$0.hasPrefix("custom-dhikr-sched-") })
+            } else {
+                scheduleCustomAdhkar(center, pending: pending)
+            }
             center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                 $0.hasPrefix("task-")
             })
@@ -1869,7 +2280,15 @@ enum PrayerScheduler {
             // replacing it meant the interval never elapsed. Keep the
             // existing request untouched when it already matches the
             // chosen interval; only replace on an actual change/off.
-            let wanted = SakinaNotify.salawatInterval
+            if sched.anyEnabled {
+                center.removePendingNotificationRequests(
+                    withIdentifiers: ids.filter {
+                        $0.hasPrefix("salawat-sched-")
+                            || $0.hasPrefix("custom-dhikr-sched-") })
+                scheduleAdhkarSalawat(center)
+            }
+            let wanted = sched.salawat.enabled
+                ? 0 : SakinaNotify.salawatInterval
             let existing = pending.first { $0.identifier == "salawat-reminder" }
             let existingInterval = (existing?.trigger
                 as? UNTimeIntervalNotificationTrigger)?.timeInterval
@@ -2212,6 +2631,71 @@ enum PrayerScheduler {
         }
     }
 
+    /// Nearest scheduled adhkar/salawat events as one-shots.
+    /// The 64 cap cannot hold a full dense day, so the nearest
+    /// `scheduleSlots` events are armed and refilled on every
+    /// launch/foreground/background refresh (scheduleAll).
+    static let scheduleSlots = 20
+    static func scheduleAdhkarSalawat(
+        _ center: UNUserNotificationCenter) {
+        let events = SakinaNotify.scheduleEvents()
+        guard !events.isEmpty else { return }
+        let cal = Calendar.current
+        let now = Date()
+        var armed = 0
+        for dayOffset in 0..<3 where armed < scheduleSlots {
+            guard let day = cal.date(byAdding: .day,
+                                     value: dayOffset, to: now)
+            else { continue }
+            for ev in events where armed < scheduleSlots {
+                var comps = cal.dateComponents([.year, .month, .day],
+                                               from: day)
+                comps.hour = ev.minute / 60
+                comps.minute = ev.minute % 60
+                guard let fire = cal.date(from: comps), fire > now
+                else { continue }
+                let content = UNMutableNotificationContent()
+                let stamp = SakinaTodayTasks.dateKey(day)
+                    + "-\(ev.minute)"
+                if ev.kind == "salawat" {
+                    content.title = "صلِّ على النبي ﷺ"
+                    content.body = "اللهم صلِّ وسلم وبارك على سيدنا محمد\nفضلها: «مَنْ صَلَّى عَلَيَّ صَلَاةً صَلَّى اللَّهُ عَلَيْهِ بِهَا عَشْرًا» (رواه مسلم)."
+                    stampTask(content, key: "salawat",
+                              countSalawat: true)
+                    applyAudible(content,
+                                 soundName: SakinaNotify.salawatSoundName)
+                    center.add(UNNotificationRequest(
+                        identifier: "salawat-sched-\(stamp)",
+                        content: content,
+                        trigger: UNCalendarNotificationTrigger(
+                            dateMatching: comps, repeats: false)))
+                } else {
+                    guard let dhikr = ev.dhikr else { continue }
+                    content.title = "ذِكرك"
+                    content.body = dhikr.text
+                    content.categoryIdentifier = customDhikrCategory
+                    content.userInfo = [
+                        "customDhikrText": dhikr.text,
+                        "customDhikrID": dhikr.id,
+                        "customDhikrPreset": dhikr.preset ?? ""]
+                    if let p = SakinaNotify.presetDhikr(dhikr.preset) {
+                        applyAudible(content, soundName: p.sound)
+                    } else {
+                        content.sound = .default
+                        content.interruptionLevel = .active
+                        content.relevanceScore = 0.5
+                    }
+                    center.add(UNNotificationRequest(
+                        identifier: "custom-dhikr-sched-\(stamp)-\(dhikr.id)",
+                        content: content,
+                        trigger: UNCalendarNotificationTrigger(
+                            dateMatching: comps, repeats: false)))
+                }
+                armed += 1
+            }
+        }
+    }
+
     static func scheduleSalawat(_ center: UNUserNotificationCenter) {
         let minutes = SakinaNotify.salawatInterval
         // Only intervals the settings UI offers; a corrupted value must
@@ -2292,29 +2776,43 @@ enum PrayerScheduler {
                                     "Asr", "Maghrib", "Isha"]
     static func cachedTimings(date: Date,
                               context: PrayerContext) -> [String: String]? {
-        SakinaShared.sharedPrayerDefaults?
+        // Shared suite first, dual defaults second: without an App
+        // Group the widget still caches what it fetched itself, so
+        // a later offline timeline keeps real times (1.2.6).
+        if let hit = SakinaShared.sharedPrayerDefaults?
+            .dictionary(forKey: cacheKey(date, context))
+            as? [String: String] { return hit }
+        return SakinaShared.defaults
             .dictionary(forKey: cacheKey(date, context))
             as? [String: String]
     }
     private static func storeTimings(_ timings: [String: String],
                                      date: Date,
                                      context: PrayerContext) {
-        guard let store = SakinaShared.sharedPrayerDefaults
-        else { return }
-        store.set(timings, forKey: cacheKey(date, context))
-        let keys = store.dictionaryRepresentation().keys
-            .filter { $0.hasPrefix("prayer-v3-timings-") }
         let today = context.civilDate(Date())
-        let expired = keys.filter { String($0.suffix(10)) < today }
-        for key in expired { store.removeObject(forKey: key) }
-        let other = keys.filter {
-            !$0.hasPrefix("prayer-v3-timings-" + context.key + "-")
-                && !expired.contains($0)
+        func prune(_ keys: [String],
+                   _ remove: (String) -> Void) {
+            let expired = keys.filter { String($0.suffix(10)) < today }
+            for key in expired { remove(key) }
+            let other = keys.filter {
+                !$0.hasPrefix("prayer-v3-timings-" + context.key + "-")
+                    && !expired.contains($0)
+            }
+            for key in other.sorted().dropLast(14) { remove(key) }
         }
-        for key in other.sorted().dropLast(14) {
-            store.removeObject(forKey: key)
+        if let store = SakinaShared.sharedPrayerDefaults {
+            store.set(timings, forKey: cacheKey(date, context))
+            prune(store.dictionaryRepresentation().keys.filter {
+                $0.hasPrefix("prayer-v3-timings-")
+            }) { store.removeObject(forKey: $0) }
+            store.synchronize()
         }
-        store.synchronize()
+        SakinaShared.defaults.set(timings,
+                                  forKey: cacheKey(date, context))
+        prune(SakinaShared.defaults
+            .keys(withPrefix: "prayer-v3-timings-")) {
+            SakinaShared.defaults.removeObject(forKey: $0)
+        }
     }
 
     /// A timings payload is usable only complete and well-formed:
@@ -2386,8 +2884,8 @@ enum PrayerScheduler {
     /// Tomorrow's real Fajr in the context's zone, from tomorrow's
     /// timings — not today's Fajr + 24h.
     static func tomorrowFajrDate() -> Date? {
-        guard let context = PrayerContext.current,
-              let tomorrow = context.calendar.date(
+        let context = PrayerContext.current
+        guard let tomorrow = context.calendar.date(
                   byAdding: .day, value: 1, to: Date()),
               let fajr = cachedTimings(date: tomorrow,
                                        context: context)?["Fajr"]
@@ -2395,8 +2893,8 @@ enum PrayerScheduler {
         return context.prayerTime(fajr, day: tomorrow)
     }
     static func fetchTomorrowFajr(completion: @escaping (Date?) -> Void) {
-        guard let context = PrayerContext.current,
-              let tomorrow = context.calendar.date(
+        let context = PrayerContext.current
+        guard let tomorrow = context.calendar.date(
                   byAdding: .day, value: 1, to: Date()) else {
             completion(nil); return
         }

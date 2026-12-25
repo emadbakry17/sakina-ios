@@ -119,8 +119,7 @@ struct Provider: TimelineProvider {
             // midnight with tomorrow's real times, so a deferred
             // reload still shows the right day and Fajr.
             let now = Date()
-            let calendar = PrayerContext.current?.calendar
-                ?? Calendar.current
+            let calendar = PrayerContext.current.calendar
             let midnight = calendar.date(
                 byAdding: .day, value: 1,
                 to: calendar.startOfDay(for: now))
@@ -144,14 +143,16 @@ struct Provider: TimelineProvider {
 
         // Today AND tomorrow, through the scheduler's own fetch on
         // the one PrayerContext the app/notifications use (same
-        // place, zone, method, school, same shared cache), never
-        // invented sample times. No context = unavailable entry.
+        // place, zone, method, school, same cache), never invented
+        // sample times. Since 1.2.6 `current` is never nil: with
+        // no working App Group it resolves via dual defaults /
+        // pasteboard sync / saved loc-* / the Rafha default, and
+        // this timeline fetches the times from the network itself.
         // Tomorrow is what makes the midnight entry and tomorrow's
         // Fajr real instead of today + 24h.
         let now = Date()
-        guard let context = PrayerContext.current else {
-            completion([]); return
-        }
+        _ = SakinaPasteboardSync.read(force: true)
+        let context = PrayerContext.current
         let calendar = context.calendar
         let tomorrow = calendar.date(
             byAdding: .day, value: 1,
@@ -1156,8 +1157,12 @@ struct TodayTasksEntry: TimelineEntry {
 
 struct TodayTasksProvider: TimelineProvider {
     private func entry(at date: Date) -> TodayTasksEntry {
-        // load(for:) returns a fresh day for tomorrow, so the entry
-        // scheduled at midnight resets the checks by itself.
+        // Read the pasteboard sync channel in the timeline (1.2.6)
+        // and merge by updatedAt inside load(for:): checks made in
+        // the app reach this widget even with no working App
+        // Group, and load(for:) returns a fresh day for tomorrow,
+        // so the midnight entry resets the checks by itself.
+        _ = SakinaPasteboardSync.read(force: true)
         let state = SakinaTodayTasks.load(for: date)
         return TodayTasksEntry(date: date, done: Set(state.done),
                                salawat: state.salawat)
