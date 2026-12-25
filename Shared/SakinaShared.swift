@@ -899,7 +899,6 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         loadAndPlay()
     }
 
-    @MainActor
     /// A track that fails to load must release native ownership:
     /// nativeActive stuck true blocked every page sync and froze
     /// the mini player on a dead track (audit high 22).
@@ -961,8 +960,8 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 case .failed:
                     self.handleLoadFailure()
                 case .readyToPlay:
-                    if let d = item.duration.seconds,
-                       d.isFinite, d > 0 {
+                    let d = item.duration.seconds
+                    if d.isFinite, d > 0 {
                         SakinaState.duration = d
                     }
                     if let track = SakinaState.current {
