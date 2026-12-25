@@ -921,7 +921,6 @@ enum SakinaPasteboardSync {
               let board = UIPasteboard(name: pasteboardName,
                                        create: true)
         else { return }
-        board.isPersistent = true
         board.setData(data, forPasteboardType: dataType)
         lock.lock()
         cached = envelope; cachedAt = Date(); lastPublished = envelope
@@ -2313,8 +2312,7 @@ enum PrayerScheduler {
             // switch (the user picked a lead time explicitly), but they
             // respect each prayer's own toggle below.
             let preMinutes = SakinaNotify.prePrayerMinutes
-            guard let prayerContext,
-                  SakinaNotify.adhanMaster || preMinutes > 0,
+            guard SakinaNotify.adhanMaster || preMinutes > 0,
                   budget.prayerHorizon > 0 else {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
