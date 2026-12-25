@@ -86,15 +86,10 @@ final class DhikrSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
 /// Custom-dhikr notification category with «تم ✓», registered together
 /// with the task/salawat categories (setNotificationCategories replaces
 /// the whole set, so all three must be registered in one call).
-/// NOTE: the pending custom-dhikr requests are built in
-/// Shared/SakinaShared.swift (scheduleCustomAdhkar), which does not yet
-/// stamp content.categoryIdentifier = customDhikrCategory; until it
-/// does, iOS cannot show the action on those banners. Registering and
-/// handling it here makes the action work as soon as that one line
-/// lands there — rewriting pending requests from here would reset
-/// their repeating-interval countdown, so we deliberately do not.
+/// customDhikrCategory itself is declared once in
+/// Shared/SakinaShared.swift (compiled into this target too), where
+/// scheduleCustomAdhkar stamps it on the pending requests.
 extension PrayerScheduler {
-    static let customDhikrCategory = "SAKINA_CUSTOM_DHIKR"
     static func registerCategoriesWithDhikr() {
         let done = UNNotificationAction(identifier: doneActionID,
                                         title: "تم ✓", options: [])
@@ -830,7 +825,7 @@ struct WebView: UIViewRepresentable {
                 "if (window.__sakinaLocationResult) " +
                 "window.__sakinaLocationResult(lat, lng, acc)",
                 arguments: ["lat": lat, "lng": lng, "acc": acc],
-                in: nil, contentWorld: .page, completionHandler: nil)
+                in: nil, in: .page, completionHandler: nil)
         }
         func locationManager(_ manager: CLLocationManager,
                              didFailWithError error: Error) {
@@ -849,7 +844,7 @@ struct WebView: UIViewRepresentable {
                 "if (window.__sakinaLocationError) " +
                 "window.__sakinaLocationError(code, message)",
                 arguments: ["code": code, "message": message],
-                in: nil, contentWorld: .page, completionHandler: nil)
+                in: nil, in: .page, completionHandler: nil)
         }
 
         /// Full persisted native state for the in-page controls card.
@@ -913,7 +908,7 @@ struct WebView: UIViewRepresentable {
                         "if (window.__sakinaNativeState) " +
                         "window.__sakinaNativeState(state)",
                         arguments: ["state": enriched],
-                        in: nil, contentWorld: .page, completionHandler: nil)
+                        in: nil, in: .page, completionHandler: nil)
                 }
             }
         }
@@ -1119,7 +1114,7 @@ struct WebView: UIViewRepresentable {
                 "if (window.__sakinaNativePlayback) " +
                 "window.__sakinaNativePlayback(state)",
                 arguments: ["state": state],
-                in: nil, contentWorld: .page, completionHandler: nil)
+                in: nil, in: .page, completionHandler: nil)
         }
         func handleNativeControl(_ b: [String: Any]) {
             let action = b["action"] as? String ?? ""
@@ -1172,8 +1167,8 @@ struct WebView: UIViewRepresentable {
                     document.body.childElementCount > 0 &&
                     (document.body.innerText || '').trim().length > 0;
                 """,
-                arguments: [:], in: nil, contentWorld: .page
-            ) { [weak self] result in
+                arguments: [:], in: nil, in: .page,
+                completionHandler: { [weak self] (result: Result<Any, Error>) in
                 guard let self, !self.readyReported else { return }
                 switch result {
                 case .success(let value) where (value as? Bool) == true:
@@ -1191,7 +1186,7 @@ struct WebView: UIViewRepresentable {
                     // splash emergency limit + retry, rather than
                     // revealing a half-booted page.
                 }
-            }
+                })
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                      withError error: Error) {
