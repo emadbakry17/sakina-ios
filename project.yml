@@ -14,6 +14,7 @@ targets:
       path: Sakina/Sakina.entitlements
       properties:
         com.apple.security.application-groups: [group.org.neocities.alsakina.sakina]
+        com.apple.developer.usernotifications.time-sensitive: true
     dependencies:
       - target: SakinaWidget
         embed: true
@@ -27,7 +28,10 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: org.neocities.alsakina.sakina
             CFBundleURLSchemes: [sakina]
-        UILaunchStoryboardName: ""
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+          UIImageName: SplashLogo
+          UIImageRespectsSafeAreaInsets: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -35,8 +39,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina
-        MARKETING_VERSION: "1.2.1"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "1.2.3"
+        CURRENT_PROJECT_VERSION: "6"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
   SakinaWidget:
@@ -60,6 +64,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.neocities.alsakina.sakina.widget
-        MARKETING_VERSION: "1.2.1"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "1.2.3"
+        CURRENT_PROJECT_VERSION: "6"
         TARGETED_DEVICE_FAMILY: "1"
