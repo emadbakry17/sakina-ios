@@ -1465,10 +1465,9 @@ enum SakinaNotify {
     }
     /// Chosen adhan voice, synced from the page list. All keys match
     /// the page exactly. Notification sounds are bundled per voice as
-    /// adhan-<key>.caf (28s, normalized) in the cable batch; until a
-    /// voice's file is bundled, bundledAdhanVoices keeps the scheduler
-    /// on the existing adhan.caf instead of naming a missing file
-    /// (which iOS would play as the default sound / silence).
+    /// adhan-<key>.caf (28s, normalized). A chosen voice whose file
+    /// is missing is an error (logged, adhan request skipped), never
+    /// a silent fallback to adhan.caf / another muezzin.
     static let adhanVoices = ["makkah", "madinah", "aqsa", "azhar",
         "rifaat", "abdulbasit", "husary", "shuaisha", "mustafa",
         "afasy", "qatami", "dosari", "turkey"]
@@ -1495,9 +1494,31 @@ enum SakinaNotify {
             d.synchronize()
         }
     }
+    /// Sound file for the saved voice: adhan-<id>.caf for the
+    /// saved id, adhan.caf only when no voice was ever chosen.
+    /// A saved id never maps to the generic file.
     static var adhanSoundName: String {
-        guard let v = adhanMuezzin, bundledAdhanVoices.contains(v)
-        else { return "adhan.caf" }
+        guard let v = adhanMuezzin else { return "adhan.caf" }
+        return "adhan-\(v).caf"
+    }
+    /// adhanSoundName when the matching clip is actually bundled,
+    /// else nil + a log line. The scheduler uses this so a voice
+    /// added to adhanVoices without its .caf fails loudly in the
+    /// log and skips the adhan request instead of silently
+    /// playing the generic adhan.caf (a different muezzin).
+    /// Bundle membership is judged by bundledAdhanVoices, not by
+    /// probing Bundle.main: this code also runs in the widget
+    /// process, whose bundle does not contain the .caf files
+    /// (iOS resolves notification sounds from the app bundle).
+    static var adhanSoundNameIfBundled: String? {
+        guard let v = adhanMuezzin else { return "adhan.caf" }
+        guard bundledAdhanVoices.contains(v) else {
+            NSLog("[Sakina] adhan voice %@ has no bundled "
+                  + "adhan-%@.caf; skipping adhan sound "
+                  + "(no generic fallback)",
+                  v as NSString, v as NSString)
+            return nil
+        }
         return "adhan-\(v).caf"
     }
     /// Pre-prayer reminder lead time in minutes; 0 = off. Same choices
@@ -2368,6 +2389,12 @@ enum PrayerScheduler {
             // Hold the scheduleAll gate until every fetch has landed;
             // releasing it early let a rerun interleave remove/add with
             // this run and delete or duplicate freshly added requests.
+            // Resolve the saved voice's clip once per run: nil
+            // (chosen voice, missing .caf) logs inside
+            // adhanSoundNameIfBundled and skips adhan requests
+            // below; pre-prayer reminders still schedule. Never a
+            // silent generic fallback to another muezzin.
+            let adhanSound = SakinaNotify.adhanSoundNameIfBundled
             let finishLock = NSLock()
             var remaining = horizon
             func fetchDone() {
@@ -2406,12 +2433,13 @@ enum PrayerScheduler {
                               let prayerAt = prayerContext.prayerTime(
                                   t, day: date)
                         else { continue }
-                        if SakinaNotify.adhanMaster, prayerAt > Date() {
+                        if SakinaNotify.adhanMaster, prayerAt > Date(),
+                           let adhanSound {
                             let content = UNMutableNotificationContent()
                             content.title = "حان وقت صلاة \(arabic)"
                             content.body = "الله أكبر، الله أكبر · حي على الصلاة\nفضلها: ﴿إِنَّ الصَّلَاةَ تَنْهَىٰ عَنِ الْفَحْشَاءِ وَالْمُنكَرِ﴾ [العنكبوت: ٤٥]، والصلوات الخمس كفّارة لما بينهن ما اجتُنبت الكبائر (رواه مسلم)."
                             stampTask(content, key: key.lowercased(), date: prayerAt)
-                            applyAudible(content, soundName: SakinaNotify.adhanSoundName,
+                            applyAudible(content, soundName: adhanSound,
                                          adhan: true)
                             var comps = prayerContext.calendar
                                 .dateComponents(
@@ -2761,11 +2789,17 @@ enum PrayerScheduler {
     }
 
     /// Fires a test adhan notification in 5 seconds (settings sheet).
+    /// Delivery test only — instant in-app preview is the
+    /// previewAdhan bridge channel (AVAudioPlayer), not this.
     static func testAdhan() {
+        // Missing clip for the saved voice: logged inside
+        // adhanSoundNameIfBundled; do not substitute adhan.caf.
+        guard let soundName = SakinaNotify.adhanSoundNameIfBundled
+        else { return }
         let content = UNMutableNotificationContent()
         content.title = "تجربة الأذان"
         content.body = "كده هيوصلك الأذان وقت كل صلاة مفعّلة\nفضلها: ﴿إِنَّ الصَّلَاةَ تَنْهَىٰ عَنِ الْفَحْشَاءِ وَالْمُنكَرِ﴾ [العنكبوت: ٤٥]، والصلوات الخمس كفّارة لما بينهن ما اجتُنبت الكبائر (رواه مسلم)."
-        applyAudible(content, soundName: SakinaNotify.adhanSoundName,
+        applyAudible(content, soundName: soundName,
                                          adhan: true)
         UNUserNotificationCenter.current().add(UNNotificationRequest(
             identifier: "adhan-test", content: content,
