@@ -888,8 +888,19 @@ struct WebView: UIViewRepresentable {
             let school = BridgeInput.int(settings["school"], in: 0...1) ?? 0
             var context: PrayerContext?
             if source == "gps",
-               let coordinate = SakinaLocation.coordinate,
-               let tz = SakinaLocation.timeZoneID {
+               let coordinate = SakinaLocation.coordinate {
+                // Upgrade path: coords saved before loc-timezone
+                // existed. Fall back to page/device zone and
+                // backfill loc-timezone instead of failing.
+                let tz = SakinaLocation.timeZoneID
+                    ?? BridgeInput.string(settings["zone"], max: 64)
+                    ?? TimeZone.current.identifier
+                if SakinaLocation.timeZoneID == nil {
+                    SakinaLocation.save(
+                        latitude: coordinate.latitude,
+                        longitude: coordinate.longitude,
+                        city: SakinaLocation.city, zone: tz)
+                }
                 context = PrayerContext.make(
                     source: source, latitude: coordinate.latitude,
                     longitude: coordinate.longitude,
@@ -909,7 +920,12 @@ struct WebView: UIViewRepresentable {
                     city: city, zone: zone,
                     method: method, school: school)
             }
-            let changed = PrayerContext.update(context)
+            let changed: Bool
+            if source == "unset" {
+                PrayerContext.clear(); changed = true
+            } else {
+                changed = PrayerContext.update(context)
+            }
             if changed || preChanged {
                 SakinaWidgetKinds.reloadPrayer()
                 if needsAuthorization {
@@ -1293,6 +1309,7 @@ struct WebView: UIViewRepresentable {
                 "customAdhkar": SakinaNotify.customAdhkarJSON,
                 "prePrayerMinutes": SakinaNotify.prePrayerMinutes,
                 "todayTasksReminders": SakinaNotify.todayTasksReminders,
+                "groupDiagnostics": SakinaShared.groupDiagnostics,
                 "prayerMethod": SakinaLocation.prayerMethod,
                 "prayerSchool": SakinaLocation.prayerSchool,
                 // False until the chosen muezzin's .caf is bundled;
