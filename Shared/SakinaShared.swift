@@ -18,30 +18,64 @@ enum SakinaShared {
     // Reading only Bundle.main made the widget fall back to the declared
     // (rewritten-away) group, so it saw empty settings: adhan toggles lost
     // and location back to the Riyadh default after every app close.
-    static let appGroup: String = {
-        var candidates: [URL] = []
-        if let u = Bundle.main.url(forResource: "embedded",
-                                   withExtension: "mobileprovision") {
-            candidates.append(u)
+    /// AltStore/SideStore rewrite the granted group to
+    /// group.<declared>.<TEAMID> and record it in ALTAppGroups in
+    /// Info.plist (app and appex). Probe every candidate and keep
+    /// the first whose container actually opens in THIS process;
+    /// picking the first string match chose a group the widget
+    /// could not open, splitting app and widget storage (1.2.5).
+    static let appGroupCandidates: [String] = {
+        var out: [String] = []
+        func add(_ g: String?) {
+            if let g, g.hasPrefix("group."), !out.contains(g) { out.append(g) }
         }
+        var bundles: [Bundle] = [Bundle.main]
         var dir = Bundle.main.bundleURL
         for _ in 0..<4 {
             dir = dir.deletingLastPathComponent()
-            candidates.append(dir.appendingPathComponent("embedded.mobileprovision"))
-        }
-        for url in candidates {
-            // Defensive: never scan an unexpectedly huge file at startup.
-            guard let data = try? Data(contentsOf: url), data.count < 2_000_000,
-                  let text = String(data: data, encoding: .isoLatin1) else { continue }
-            let matches = text.matches(of: /group\.[A-Za-z0-9._-]+/)
-                .map { String($0.output) }
-            if let ours = matches.first(where: { $0.contains("alsakina") }) {
-                return ours
+            if dir.pathExtension == "app", let b = Bundle(url: dir) {
+                bundles.append(b)
             }
-            if let first = matches.first { return first }
         }
-        return "group.org.neocities.alsakina.sakina"
+        for b in bundles {
+            if let groups = b.object(forInfoDictionaryKey: "ALTAppGroups")
+                as? [String] { groups.forEach(add) }
+            add(b.object(forInfoDictionaryKey: "ALTAppGroup") as? String)
+        }
+        var profiles: [URL] = []
+        for b in bundles {
+            if let u = b.url(forResource: "embedded",
+                             withExtension: "mobileprovision") {
+                profiles.append(u)
+            }
+        }
+        for url in profiles {
+            guard let data = try? Data(contentsOf: url), data.count < 2_000_000,
+                  let text = String(data: data, encoding: .isoLatin1)
+            else { continue }
+            text.matches(of: /group\.[A-Za-z0-9._-]+/)
+                .map { String($0.output) }
+                .filter { $0.contains("alsakina") }
+                .forEach(add)
+        }
+        add("group.org.neocities.alsakina.sakina")
+        return out
     }()
+    static let appGroup: String =
+        appGroupCandidates.first {
+            FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: $0) != nil
+        } ?? appGroupCandidates.first
+        ?? "group.org.neocities.alsakina.sakina"
+    /// Diagnostics for pushNativeState / widget timeline: which
+    /// group this process resolved and whether it truly opens.
+    static var groupDiagnostics: [String: Any] {
+        ["resolved": appGroup,
+         "candidates": appGroupCandidates,
+         "containerOpen": FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup) != nil,
+         "bundleID": Bundle.main.bundleIdentifier ?? ""]
+    }
     /// Dual-write store: every write lands in BOTH the App Group suite
     /// (shared app↔widget) and this process's standard defaults, and reads
     /// fall back to standard (backfilling the suite). Settings therefore
@@ -580,15 +614,21 @@ struct PrayerContext: Codable, Equatable {
     }
     /// Returns true when the stored context actually changed.
     static func update(_ value: PrayerContext?) -> Bool {
+        // A failed request must never erase a valid stored context;
+        // only explicit clear() (user unset) removes it (1.2.5).
+        guard let value else { return false }
         guard let store = SakinaShared.sharedPrayerDefaults,
               current != value else { return false }
-        if let value, let data = try? JSONEncoder().encode(value) {
-            store.set(data, forKey: "prayer-context-v3")
-        } else {
-            store.removeObject(forKey: "prayer-context-v3")
-        }
+        guard let data = try? JSONEncoder().encode(value)
+        else { return false }
+        store.set(data, forKey: "prayer-context-v3")
         store.synchronize()
         return true
+    }
+    static func clear() {
+        SakinaShared.sharedPrayerDefaults?
+            .removeObject(forKey: "prayer-context-v3")
+        SakinaShared.sharedPrayerDefaults?.synchronize()
     }
     var calendar: Calendar {
         var c = Calendar(identifier: .gregorian)
