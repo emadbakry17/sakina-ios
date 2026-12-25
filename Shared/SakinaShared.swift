@@ -48,6 +48,19 @@ enum SakinaShared {
     /// survive app close/relaunch and a temporarily unreachable group;
     /// they only reset on uninstall, like every native app.
     static let defaults = SakinaDefaults(suiteName: appGroup)
+    /// The prayer context lives ONLY in the real App Group suite
+    /// (never the dual-write local fallback): app, widget and
+    /// notifications must read one and the same context, and a
+    /// context only this process can see would split the times.
+    /// hasSharedContainer is the guard the bridge checks before
+    /// accepting a shared-prayer request (fail "group").
+    static var hasSharedContainer: Bool { sharedPrayerDefaults != nil }
+    static let sharedPrayerDefaults: UserDefaults? = {
+        guard FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroup) != nil
+        else { return nil }
+        return UserDefaults(suiteName: appGroup)
+    }()
     /// Fixed POSIX/Gregorian formatter for machine dates (AlAdhan URL,
     /// cache keys, dateKey). Without it, a device set to a Hijri
     /// calendar or Arabic-Indic digits produces a different string
@@ -228,7 +241,7 @@ final class SakinaDefaults: @unchecked Sendable {
         "adhkar-morning", "adhkar-evening",
         "adhkar-morning-hour", "adhkar-morning-minute",
         "adhkar-evening-hour", "adhkar-evening-minute",
-        "loc-lat", "loc-lng", "loc-city", "loc-updatedAt",
+        "loc-lat", "loc-lng", "loc-city", "loc-updatedAt", "loc-timezone",
         "pre-prayer-minutes", "prayer-lat", "prayer-lng", "prayer-city",
         "today-tasks-reminders", "today-tasks-done", "today-tasks-state",
         "smart-wird", "critical-alerts-enabled", "salawat-scheduled-audible", "custom-adhkar",
@@ -485,7 +498,7 @@ enum SakinaLocation {
         (v * 10000).rounded() / 10000
     }
     static func save(latitude rawLat: Double, longitude rawLng: Double,
-                     city: String? = nil) {
+                     city: String? = nil, zone: String? = nil) {
         guard rawLat.isFinite, rawLng.isFinite,
               (-90...90).contains(rawLat),
               (-180...180).contains(rawLng),
@@ -493,11 +506,18 @@ enum SakinaLocation {
         let latitude = rounded(rawLat), longitude = rounded(rawLng)
         let d = SakinaShared.defaults
         // A fix far from the previous one with no city name must not
-        // keep showing the old city next to the new coordinates.
-        if let old = coordinate, city == nil,
+        // keep showing the old city next to the new coordinates, and
+        // a far move without a fresh zone must not keep the old
+        // loc-timezone: the GPS prayer context is built from it, so
+        // a stale zone would compute another city's times.
+        if let old = coordinate,
            (abs(old.latitude - latitude) > 0.01
             || abs(old.longitude - longitude) > 0.01) {
-            d.removeObject(forKey: "loc-city")
+            if city == nil { d.removeObject(forKey: "loc-city") }
+            if zone == nil { d.removeObject(forKey: "loc-timezone") }
+        }
+        if let zone, TimeZone(identifier: zone) != nil {
+            d.set(zone, forKey: "loc-timezone")
         }
         d.set(latitude, forKey: "loc-lat")
         d.set(longitude, forKey: "loc-lng")
@@ -508,93 +528,104 @@ enum SakinaLocation {
         d.synchronize()
     }
     static var city: String? { SakinaShared.defaults.string(forKey: "loc-city") }
-    /// Prayer settings synced from the page (city/method/madhhab the user
-    /// actually picked there). The native scheduler previously ignored
-    /// them and always used method 4 + native-fix/Riyadh, so a pre-prayer
-    /// reminder could be timed for the wrong city/method entirely.
-    /// This is ONLY the page-synced coordinate (nil when the page never
-    /// synced one) — kept separate so change detection compares like
-    /// with like. It is not the coordinate timings are computed for.
-    static var prayerCoordinate: (latitude: Double, longitude: Double)? {
-        let d = SakinaShared.defaults
-        guard d.object(forKey: "prayer-lat") != nil,
-              d.object(forKey: "prayer-lng") != nil else { return nil }
-        let lat = d.double(forKey: "prayer-lat"), lng = d.double(forKey: "prayer-lng")
-        guard (-90...90).contains(lat), (-180...180).contains(lng),
-              !(lat == 0 && lng == 0) else { return nil }
-        return (lat, lng)
+    /// IANA zone of the last GPS fix (from reverse geocoding), the
+    /// zone a "gps" PrayerContext is built with.
+    static var timeZoneID: String? {
+        SakinaShared.defaults.string(forKey: "loc-timezone")
     }
-    /// The coordinate prayer times/widget actually follow: the
-    /// page-synced coordinate FIRST — it is exactly what the in-app
-    /// page computes and displays its times from (explicit city pick,
-    /// or the native GPS fix the page adopted and synced back), so
-    /// widget/notification times match the app to the minute. The
-    /// raw GPS fix outranking it made the widget compute from a
-    /// different point than the page and drift by minutes (user
-    /// device, 2026-12-25: app Isha 6:40, widget 6:42, same city).
-    /// One exception: a page coordinate that is still the built-in
-    /// Riyadh default (synced before any pick/fix) never outranks a
-    /// real GPS fix far from Riyadh — that was the old
-    /// widget-on-Riyadh bug. The prayerSettings sync guard already
-    /// keeps a default sync from overwriting a saved fix; this is
-    /// the belt to that suspenders for a first-install sync that
-    /// landed before the first fix.
-    static var effectiveCoordinate: (latitude: Double, longitude: Double)? {
-        if let page = prayerCoordinate {
-            let pageIsDefault = abs(page.latitude - 24.7136) < 0.5
-                && abs(page.longitude - 46.6753) < 0.5
-            if pageIsDefault, let gps = coordinate,
-               (abs(gps.latitude - 24.7136) >= 0.5
-                || abs(gps.longitude - 46.6753) >= 0.5) {
-                return gps
-            }
-            return page
+    /// Method/school come from the one PrayerContext (defaults only
+    /// until the page first syncs a context).
+    static var prayerMethod: Int { PrayerContext.current?.method ?? 4 }
+    static var prayerSchool: Int { PrayerContext.current?.school ?? 0 }
+}
+
+/// One selected location and one stored context for the app, widgets
+/// and notifications (1.2.4): the page picks manual/gps/unset, native
+/// stores exactly that context in the App Group, and every surface —
+/// in-app card (via the sharedPrayer reply), widget timelines and
+/// adhan/pre-prayer notifications — computes from it and its zone.
+/// No context = no invented fallback times anywhere.
+struct PrayerContext: Codable, Equatable {
+    let source: String
+    let latitude: Double
+    let longitude: Double
+    let city: String
+    let zone: String
+    let method: Int
+    let school: Int
+
+    static func make(source: String, latitude: Double, longitude: Double,
+                     city: String, zone: String, method: Int,
+                     school: Int) -> PrayerContext? {
+        guard ["manual", "gps"].contains(source),
+              latitude.isFinite, longitude.isFinite,
+              (-90...90).contains(latitude),
+              (-180...180).contains(longitude),
+              !(latitude == 0 && longitude == 0),
+              !city.isEmpty, TimeZone(identifier: zone) != nil,
+              [1, 2, 3, 4, 5, 8, 9, 10, 11, 13].contains(method),
+              [0, 1].contains(school)
+        else { return nil }
+        return PrayerContext(
+            source: source,
+            latitude: (latitude * 1e6).rounded() / 1e6,
+            longitude: (longitude * 1e6).rounded() / 1e6,
+            city: String(city.prefix(100)), zone: zone,
+            method: method, school: school)
+    }
+    static var current: PrayerContext? {
+        guard let d = SakinaShared.sharedPrayerDefaults?
+            .data(forKey: "prayer-context-v3") else { return nil }
+        return try? JSONDecoder().decode(PrayerContext.self, from: d)
+    }
+    /// Returns true when the stored context actually changed.
+    static func update(_ value: PrayerContext?) -> Bool {
+        guard let store = SakinaShared.sharedPrayerDefaults,
+              current != value else { return false }
+        if let value, let data = try? JSONEncoder().encode(value) {
+            store.set(data, forKey: "prayer-context-v3")
+        } else {
+            store.removeObject(forKey: "prayer-context-v3")
         }
-        return coordinate
+        store.synchronize()
+        return true
     }
-    static var prayerMethod: Int {
-        let d = SakinaShared.defaults
-        guard d.object(forKey: "prayer-method") != nil else { return 4 }
-        let m = d.integer(forKey: "prayer-method")
-        return [1, 2, 3, 4, 5, 8, 9, 10, 11, 13].contains(m) ? m : 4
+    var calendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        if let tz = TimeZone(identifier: zone) { c.timeZone = tz }
+        return c
     }
-    static var prayerSchool: Int {
-        SakinaShared.defaults.integer(forKey: "prayer-school") == 1 ? 1 : 0
+    var key: String {
+        let lat = Int((latitude * 1e6).rounded())
+        let lon = Int((longitude * 1e6).rounded())
+        return "\(source)-\(lat)-\(lon)-\(zone)-m\(method)s\(school)"
     }
-    /// Page sync. These coordinates are the single source of truth
-    /// for widget/notification times (see effectiveCoordinate); the
-    /// sync guard in the app keeps a default-city sync from
-    /// overwriting a real fix here.
-    static func savePrayerSettings(latitude rawLat: Double,
-                                   longitude rawLng: Double,
-                                   city: String?, method: Int, school: Int) {
-        guard rawLat.isFinite, rawLng.isFinite,
-              (-90...90).contains(rawLat),
-              (-180...180).contains(rawLng),
-              !(rawLat == 0 && rawLng == 0) else { return }
-        let latitude = rounded(rawLat), longitude = rounded(rawLng)
-        let d = SakinaShared.defaults
-        d.set(latitude, forKey: "prayer-lat")
-        d.set(longitude, forKey: "prayer-lng")
-        if let city, !city.isEmpty {
-            d.set(String(city.prefix(100)), forKey: "prayer-city")
-        }
-        d.set([1, 2, 3, 4, 5, 8, 9, 10, 11, 13].contains(method) ? method : 4,
-              forKey: "prayer-method")
-        d.set(school == 1 ? 1 : 0, forKey: "prayer-school")
-        d.synchronize()
+    func civilDate(_ date: Date, format: String = "yyyy-MM-dd") -> String {
+        let f = SakinaShared.posixFormatter(format)
+        f.timeZone = calendar.timeZone
+        return f.string(from: date)
     }
-    /// AlAdhan timings URL for a date: by the effective coordinate
-    /// (the page-synced coordinate the app displays from), otherwise
-    /// the Riyadh/Umm al-Qura fallback. Same endpoint, method and
-    /// school the page itself calls, so the returned minutes are
-    /// identical.
-    static func timingsURL(date: Date, method: Int) -> URL? {
-        let day = SakinaShared.posixFormatter("dd-MM-yyyy").string(from: date)
-        if let c = effectiveCoordinate {
-            return URL(string: "https://api.aladhan.com/v1/timings/\(day)?latitude=\(rounded(c.latitude))&longitude=\(rounded(c.longitude))&method=\(prayerMethod)&school=\(prayerSchool)")
-        }
-        return URL(string: "https://api.aladhan.com/v1/timingsByCity/\(day)?city=Riyadh&country=Saudi%20Arabia&method=\(prayerMethod)&school=\(prayerSchool)")
+    func prayerTime(_ raw: String, day: Date) -> Date? {
+        let p = raw.split(separator: " ").first?
+            .split(separator: ":").compactMap { Int($0) } ?? []
+        guard p.count == 2, (0...23).contains(p[0]),
+              (0...59).contains(p[1]) else { return nil }
+        var c = calendar.dateComponents([.year, .month, .day], from: day)
+        c.hour = p[0]; c.minute = p[1]; c.second = 0
+        return calendar.date(from: c)
+    }
+    func timingsURL(_ date: Date) -> URL? {
+        var c = URLComponents()
+        c.scheme = "https"; c.host = "api.aladhan.com"
+        c.path = "/v1/timings/" + civilDate(date, format: "dd-MM-yyyy")
+        c.queryItems = [
+            .init(name: "latitude", value: String(latitude)),
+            .init(name: "longitude", value: String(longitude)),
+            .init(name: "method", value: String(method)),
+            .init(name: "school", value: String(school)),
+            .init(name: "timezonestring", value: zone),
+        ]
+        return c.url
     }
 }
 
@@ -620,6 +651,75 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     /// True only when an interruption (call etc.) paused us, so the
     /// matching interruption-ended may resume — a user pause never does.
     private var resumeAfterInterruption = false
+    /// Native sleep timer for widget-owned playback (1.2.4): the
+    /// page's own timer cannot stop the native engine once the app
+    /// is closed, so "minutes"/"surah" are enforced here. Pausing
+    /// freezes the countdown; playing resumes it.
+    private var sleepMode = "off"
+    private var sleepTotal: TimeInterval = 0
+    private var sleepRemaining: TimeInterval = 0
+    private var sleepUntil: TimeInterval?
+    private var sleepTask: Task<Void, Never>?
+
+    var sleepSnapshot: [String: Any] {
+        guard sleepMode != "off" else { return [:] }
+        var state: [String: Any] = ["mode": sleepMode,
+                                    "total": sleepTotal,
+                                    "remaining": sleepRemaining]
+        if let sleepUntil {
+            let remaining = max(
+                0, sleepUntil - ProcessInfo.processInfo.systemUptime)
+            state["remaining"] = remaining
+            state["deadline"] =
+                Date().timeIntervalSince1970 + remaining
+        }
+        return state
+    }
+    @MainActor
+    func setSleep(mode: String, seconds: Double) {
+        // Only the native engine's own playback can be sleep-timed;
+        // web-owned playback keeps the page's timer.
+        guard SakinaState.nativeActive else { return }
+        clearSleep()
+        if mode == "surah" { sleepMode = mode }
+        if mode == "minutes", seconds.isFinite,
+           (1...7200).contains(seconds) {
+            sleepMode = mode
+            sleepTotal = seconds; sleepRemaining = seconds
+            if SakinaState.isPlaying { startSleepCountdown() }
+        }
+        notifyChanged()
+    }
+    @MainActor
+    private func clearSleep() {
+        sleepTask?.cancel(); sleepTask = nil
+        sleepMode = "off"; sleepTotal = 0
+        sleepRemaining = 0; sleepUntil = nil
+    }
+    @MainActor
+    private func pauseSleepCountdown() {
+        guard let sleepUntil else { return }
+        sleepRemaining = max(
+            0, sleepUntil - ProcessInfo.processInfo.systemUptime)
+        self.sleepUntil = nil
+        sleepTask?.cancel(); sleepTask = nil
+    }
+    @MainActor
+    private func startSleepCountdown() {
+        guard sleepMode == "minutes", sleepUntil == nil else { return }
+        if sleepRemaining <= 0 { clearSleep(); pause(); return }
+        sleepUntil = ProcessInfo.processInfo.systemUptime
+            + sleepRemaining
+        let nanoseconds = UInt64(sleepRemaining * 1e9)
+        sleepTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: nanoseconds)
+            } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.clearSleep(); self.pause()
+            SakinaWidgetKinds.reloadPlayer()
+        }
+    }
 
     /// Interruption (phone call) + route change (headphones unplugged):
     /// without these the stored state kept claiming "playing" while iOS
@@ -690,7 +790,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
             SakinaState.repeatOne.toggle()
         case "stop":
             // Page started its own track: native must not double-play.
-            pause(); SakinaState.nativeActive = false
+            clearSleep(); pause(); SakinaState.nativeActive = false
         default: break
         }
         notifyChanged()
@@ -749,12 +849,14 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         SakinaState.isPlaying = true
         SakinaState.nativeActive = true
         SakinaState.updatedAt = Date().timeIntervalSince1970
+        startSleepCountdown()
         updateNowPlaying(track)
         notifyChanged()
     }
 
     @MainActor
     private func pause() {
+        pauseSleepCountdown()
         resumeAfterInterruption = false
         if let t = player?.currentTime().seconds, t.isFinite { SakinaState.position = t }
         player?.pause()
@@ -784,6 +886,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
                 player.play()
                 SakinaState.isPlaying = true
                 SakinaState.nativeActive = true
+                startSleepCountdown()
                 if let track = SakinaState.current { updateNowPlaying(track) }
             } else {
                 loadAndPlay() // sets playing state + now-playing itself
@@ -802,6 +905,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
     /// the mini player on a dead track (audit high 22).
     @MainActor
     private func handleLoadFailure() {
+        pauseSleepCountdown()
         SakinaState.isPlaying = false
         SakinaState.nativeActive = false
         SakinaState.updatedAt = Date().timeIntervalSince1970
@@ -871,8 +975,15 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                if SakinaState.repeatOne { SakinaState.position = 0; self?.loadAndPlay() }
-                else { self?.step(1) }
+                guard let self else { return }
+                if self.sleepMode == "surah" {
+                    // Sleep at end of surah wins over repeat/next.
+                    self.clearSleep(); self.pause()
+                    self.seek(to: 0)
+                    SakinaWidgetKinds.reloadPlayer()
+                } else if SakinaState.repeatOne {
+                    SakinaState.position = 0; self.loadAndPlay()
+                } else { self.step(1) }
             }
         }
         let pos = SakinaState.position
@@ -883,6 +994,7 @@ final class NativePlayer: NSObject, @unchecked Sendable {
         SakinaState.isPlaying = true
         SakinaState.nativeActive = true
         SakinaState.updatedAt = Date().timeIntervalSince1970
+        startSleepCountdown()
         updateNowPlaying(track)
         startTimeObserver()
         notifyChanged()
@@ -1411,7 +1523,6 @@ struct SakinaTodayTasks: Codable, Equatable {
 /// plus daily morning/evening adhkar reminders at the chosen times.
 /// Lives in Shared so widget toggle intents can reschedule immediately.
 enum PrayerScheduler {
-    static var method: Int { SakinaLocation.prayerMethod }
 
     // MARK: Audibility (best iOS allows without a Critical Alerts grant)
     //
@@ -1661,12 +1772,36 @@ enum PrayerScheduler {
             // cannot accumulate across days / version changes. Future
             // dated requests stay: a failed fetch must not cancel them.
             let todayKey = SakinaTodayTasks.dateKey()
+            let prayerContext = PrayerContext.current
+            let prayerNow = Date()
+            let prayerToday = prayerContext?.civilDate(prayerNow)
+                ?? todayKey
+            let previousContextKey = SakinaShared.sharedPrayerDefaults?
+                .string(forKey: "prayer-schedule-context-v3")
+            let prayerChanged = previousContextKey != prayerContext?.key
+            if prayerChanged || prayerContext == nil {
+                center.removePendingNotificationRequests(
+                    withIdentifiers: ids.filter {
+                        $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
+                    })
+                let store = SakinaShared.sharedPrayerDefaults
+                if let key = prayerContext?.key {
+                    store?.set(key, forKey: "prayer-schedule-context-v3")
+                } else {
+                    store?.removeObject(
+                        forKey: "prayer-schedule-context-v3")
+                }
+                store?.synchronize()
+            }
             center.removePendingNotificationRequests(withIdentifiers: ids.filter { id in
                 guard id.hasPrefix("prayer-") || id.hasPrefix("task-"),
                       !id.hasSuffix("-test") else { return false }
                 let suffix = String(id.suffix(10))
                 if suffix.count == 10, suffix.allSatisfy({ $0.isNumber || $0 == "-" }),
-                   suffix.contains("-") { return suffix < todayKey }
+                   suffix.contains("-") {
+                    return suffix < (id.hasPrefix("prayer-")
+                                     ? prayerToday : todayKey)
+                }
                 // Legacy offset form prayer-<key>-<0...6>: keep only the
                 // offsets this run is about to replace/remove itself.
                 if let last = id.split(separator: "-").last,
@@ -1720,7 +1855,8 @@ enum PrayerScheduler {
             // switch (the user picked a lead time explicitly), but they
             // respect each prayer's own toggle below.
             let preMinutes = SakinaNotify.prePrayerMinutes
-            guard SakinaNotify.adhanMaster || preMinutes > 0,
+            guard let prayerContext,
+                  SakinaNotify.adhanMaster || preMinutes > 0,
                   budget.prayerHorizon > 0 else {
                 center.removePendingNotificationRequests(withIdentifiers: ids.filter {
                     $0.hasPrefix("prayer-") && !$0.hasSuffix("-test")
@@ -1728,7 +1864,8 @@ enum PrayerScheduler {
                 done()
                 return
             }
-            scheduleHorizonWarning(center, horizonDays: budget.prayerHorizon)
+            scheduleHorizonWarning(center, context: prayerContext,
+                                   horizonDays: budget.prayerHorizon)
             // Adhan: only replace a day's notifications AFTER its timings
             // are in hand (network or cache). The old code deleted every
             // pending adhan first, so one failed fetch on app open silently
@@ -1740,9 +1877,9 @@ enum PrayerScheduler {
             // fetch then fails, so a settings change can never leave
             // the pending total over the cap.
             let horizon = budget.prayerHorizon
-            let horizonEndKey = Calendar.current.date(
-                byAdding: .day, value: horizon, to: Date())
-                .map { SakinaTodayTasks.dateKey($0) } ?? todayKey
+            let horizonEndKey = prayerContext.calendar.date(
+                byAdding: .day, value: horizon, to: prayerNow)
+                .map { prayerContext.civilDate($0) } ?? prayerToday
             center.removePendingNotificationRequests(withIdentifiers:
                 ids.filter { id in
                     guard id.hasPrefix("prayer-"),
@@ -1776,12 +1913,16 @@ enum PrayerScheduler {
                 if last { done() }
             }
             for dayOffset in 0..<horizon {
-                guard let date = Calendar.current.date(byAdding: .day, value: dayOffset, to: Date())
+                guard let date = prayerContext.calendar.date(
+                    byAdding: .day, value: dayOffset, to: prayerNow)
                 else { fetchDone(); continue }
-                let dateKey = SakinaTodayTasks.dateKey(date)
-                fetchTimings(date: date) { timings in
+                let dateKey = prayerContext.civilDate(date)
+                fetchTimings(date: date, context: prayerContext) { timings in
                     defer { fetchDone() }
-                    guard let timings else { return } // keep existing schedule
+                    // Context moved mid-fetch: its own reschedule
+                    // owns the new times; never write the old ones.
+                    guard PrayerContext.current == prayerContext,
+                          let timings else { return }
                     // Replace this date's requests (new dated ids and
                     // any legacy offset ids for the same slot).
                     center.removePendingNotificationRequests(withIdentifiers:
@@ -1799,7 +1940,8 @@ enum PrayerScheduler {
                     for (key, arabic) in SakinaNotify.prayers
                     where SakinaNotify.rawAdhanOn(key) {
                         guard let t = timings[key],
-                              let prayerAt = makeDate(day: date, time: t)
+                              let prayerAt = prayerContext.prayerTime(
+                                  t, day: date)
                         else { continue }
                         if SakinaNotify.adhanMaster, prayerAt > Date() {
                             let content = UNMutableNotificationContent()
@@ -1808,8 +1950,11 @@ enum PrayerScheduler {
                             stampTask(content, key: key.lowercased(), date: prayerAt)
                             applyAudible(content, soundName: SakinaNotify.adhanSoundName,
                                          adhan: true)
-                            let comps = Calendar.current.dateComponents(
-                                [.year, .month, .day, .hour, .minute], from: prayerAt)
+                            var comps = prayerContext.calendar
+                                .dateComponents(
+                                    [.year, .month, .day, .hour, .minute],
+                                    from: prayerAt)
+                            comps.timeZone = prayerContext.calendar.timeZone
                             candidates.append((prayerAt, UNNotificationRequest(
                                 identifier: "prayer-\(key)-\(dateKey)", content: content,
                                 trigger: UNCalendarNotificationTrigger(
@@ -1824,8 +1969,12 @@ enum PrayerScheduler {
                                 content.body = "استعد لصلاة \(arabic) · الساعة \(SakinaNotify.fmt12(t))\nفضلها: ﴿إِنَّ الصَّلَاةَ تَنْهَىٰ عَنِ الْفَحْشَاءِ وَالْمُنكَرِ﴾ [العنكبوت: ٤٥]، والصلوات الخمس كفّارة لما بينهن ما اجتُنبت الكبائر (رواه مسلم)."
                                 // Gentle chime, not the full adhan.
                                 applyAudible(content, soundName: "adhkar.caf")
-                                let comps = Calendar.current.dateComponents(
-                                    [.year, .month, .day, .hour, .minute], from: fire)
+                                var comps = prayerContext.calendar
+                                    .dateComponents(
+                                        [.year, .month, .day, .hour, .minute],
+                                        from: fire)
+                                comps.timeZone =
+                                    prayerContext.calendar.timeZone
                                 candidates.append((fire, UNNotificationRequest(
                                     identifier: "prayer-pre-\(key)-\(dateKey)",
                                     content: content,
@@ -1853,17 +2002,19 @@ enum PrayerScheduler {
     /// it so the schedule renews — instead of the adhan silently
     /// stopping. Every scheduleAll run pushes it back out.
     static func scheduleHorizonWarning(_ center: UNUserNotificationCenter,
+                                       context: PrayerContext,
                                        horizonDays: Int) {
         center.removePendingNotificationRequests(
             withIdentifiers: ["adhan-horizon-warning"])
         guard horizonDays >= 2,
-              let lastDay = Calendar.current.date(
+              let lastDay = context.calendar.date(
                 byAdding: .day, value: horizonDays - 1, to: Date())
         else { return }
-        var comps = Calendar.current.dateComponents(
+        var comps = context.calendar.dateComponents(
             [.year, .month, .day], from: lastDay)
         comps.hour = 9; comps.minute = 0
-        guard let fire = Calendar.current.date(from: comps),
+        comps.timeZone = context.calendar.timeZone
+        guard let fire = context.calendar.date(from: comps),
               fire > Date().addingTimeInterval(6 * 3600) else { return }
         let content = UNMutableNotificationContent()
         content.title = "سكينة"
@@ -2093,127 +2244,129 @@ enum PrayerScheduler {
             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)))
     }
 
-    private static func timingsCacheKey(date: Date) -> String {
-        let f = SakinaShared.posixFormatter("dd-MM-yyyy")
-        // Keyed by the effective coordinate at 4-decimal precision,
-        // matching timingsURL, so cached times are never another
-        // point's. (2-decimal keys let a coordinate move of up to
-        // ~1 km share a cache entry; the fetch is fresh anyway, but
-        // the offline fallback must be the same point's times.)
-        let locKey = (SakinaLocation.effectiveCoordinate.map {
-            "\(Int(($0.latitude * 10000).rounded()))-\(Int(($0.longitude * 10000).rounded()))"
-        } ?? "riyadh") + "-m\(SakinaLocation.prayerMethod)s\(SakinaLocation.prayerSchool)"
-        return "timings-cache-\(locKey)-\(f.string(from: date))"
+    private static func cacheKey(_ date: Date,
+                                 _ context: PrayerContext) -> String {
+        "prayer-v3-timings-" + context.key + "-"
+            + context.civilDate(date)
     }
-    /// Last known timings for a date (same cache the scheduler fills),
-    /// so the widget can show real cached times offline.
-    static func cachedTimings(date: Date) -> [String: String]? {
-        SakinaShared.defaults.object(forKey: timingsCacheKey(date: date))
+    static let orderedPrayerKeys = ["Fajr", "Sunrise", "Dhuhr",
+                                    "Asr", "Maghrib", "Isha"]
+    static func cachedTimings(date: Date,
+                              context: PrayerContext) -> [String: String]? {
+        SakinaShared.sharedPrayerDefaults?
+            .dictionary(forKey: cacheKey(date, context))
             as? [String: String]
     }
-    static func storeTimings(_ timings: [String: String], date: Date) {
-        SakinaShared.defaults.set(timings, forKey: timingsCacheKey(date: date))
-        pruneTimingsCache()
-    }
-    /// Cache keys are per day/location/method and were never removed.
-    /// Keep today onward (scheduler horizon) plus at most 14 keys.
-    private static func pruneTimingsCache() {
-        let f = SakinaShared.posixFormatter("dd-MM-yyyy")
-        let startOfToday = Calendar.current.startOfDay(for: Date())
-        let keys = SakinaShared.defaults.keys(withPrefix: "timings-cache-")
-        var dated: [(String, Date)] = []
-        for key in keys {
-            let suffix = String(key.suffix(10))
-            if let day = f.date(from: suffix) {
-                if day < startOfToday {
-                    SakinaShared.defaults.removeObject(forKey: key)
-                } else { dated.append((key, day)) }
-            }
+    private static func storeTimings(_ timings: [String: String],
+                                     date: Date,
+                                     context: PrayerContext) {
+        guard let store = SakinaShared.sharedPrayerDefaults
+        else { return }
+        store.set(timings, forKey: cacheKey(date, context))
+        let keys = store.dictionaryRepresentation().keys
+            .filter { $0.hasPrefix("prayer-v3-timings-") }
+        let today = context.civilDate(Date())
+        let expired = keys.filter { String($0.suffix(10)) < today }
+        for key in expired { store.removeObject(forKey: key) }
+        let other = keys.filter {
+            !$0.hasPrefix("prayer-v3-timings-" + context.key + "-")
+                && !expired.contains($0)
         }
-        if dated.count > 14 {
-            for (key, _) in dated.sorted(by: { $0.1 > $1.1 }).dropFirst(14) {
-                SakinaShared.defaults.removeObject(forKey: key)
-            }
+        for key in other.sorted().dropLast(14) {
+            store.removeObject(forKey: key)
         }
+        store.synchronize()
     }
 
     /// A timings payload is usable only complete and well-formed:
-    /// all six displayed times as HH:mm. Partial/garbled payloads
-    /// must never be cached or scheduled from.
-    static func validTimings(_ t: [String: String]?) -> [String: String]? {
+    /// all six displayed times as HH:mm in the context's zone.
+    /// Partial/garbled payloads must never be cached or scheduled.
+    static func validTimings(_ t: [String: String]?, date: Date,
+                             context: PrayerContext) -> [String: String]? {
         guard let t else { return nil }
         var out: [String: String] = [:]
-        for key in ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"] {
+        for key in orderedPrayerKeys {
             guard let raw = t[key], raw.count <= 16,
                   let hhmm = raw.split(separator: " ").first,
-                  makeDate(day: Date(), time: String(hhmm)) != nil
+                  context.prayerTime(String(hhmm), day: date) != nil
             else { return nil }
             out[key] = String(hhmm)
         }
         return out
     }
 
-    static func fetchTimings(date: Date, completion: @escaping ([String: String]?) -> Void) {
-        // Cache first: prayer times for a given date/coordinate/
-        // method/school (all in the cache key) do not change, so a
-        // complete cached day needs no network at all. This makes
-        // scheduleAll and the background refresh fast and offline-
-        // safe instead of 5–7 network fetches on every open.
-        if let cached = validTimings(cachedTimings(date: date)) {
-            completion(cached)
-            return
+    static func fetchTimings(date: Date, context: PrayerContext,
+                             completion: @escaping ([String: String]?) -> Void) {
+        // For a given context/day the first valid response is the
+        // shared schedule: cache-first makes scheduleAll, the widget
+        // and the background refresh fast and offline-safe.
+        if let cached = validTimings(
+            cachedTimings(date: date, context: context),
+            date: date, context: context) {
+            completion(cached); return
         }
-        let cached = cachedTimings(date: date)
-        guard let url = SakinaLocation.timingsURL(date: date, method: method)
-        else { completion(cached); return }
+        guard let url = context.timingsURL(date) else {
+            completion(nil); return
+        }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         URLSession.shared.dataTask(with: request) { data, response, _ in
+            // The response must be for this context's zone and this
+            // civil day — never another place's times.
             guard let data, data.count < 1_000_000,
                   (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let json = try? JSONSerialization.jsonObject(with: data)
+                      as? [String: Any],
                   let d = json["data"] as? [String: Any],
-                  let timings = validTimings(d["timings"] as? [String: String])
+                  let meta = d["meta"] as? [String: Any],
+                  meta["timezone"] as? String == context.zone,
+                  let dateMeta = d["date"] as? [String: Any],
+                  let gregorian = dateMeta["gregorian"]
+                      as? [String: Any],
+                  gregorian["date"] as? String
+                      == context.civilDate(date, format: "dd-MM-yyyy"),
+                  let timings = validTimings(
+                      d["timings"] as? [String: String],
+                      date: date, context: context)
             else {
-                completion(cached) // offline: last known timings, not Riyadh reset
+                completion(validTimings(
+                    cachedTimings(date: date, context: context),
+                    date: date, context: context))
                 return
             }
-            storeTimings(timings, date: date)
+            if let existing = validTimings(
+                cachedTimings(date: date, context: context),
+                date: date, context: context) {
+                completion(existing); return
+            }
+            storeTimings(timings, date: date, context: context)
             completion(timings)
         }.resume()
     }
 
-    static func makeDate(day: Date, time: String) -> Date? {
-        let parts = time.split(separator: " ").first?.split(separator: ":")
-            .compactMap { Int($0) } ?? []
-        guard parts.count >= 2,
-              (0...23).contains(parts[0]), (0...59).contains(parts[1])
-        else { return nil }
-        var comps = Calendar.current.dateComponents([.year, .month, .day], from: day)
-        comps.hour = parts[0]; comps.minute = parts[1]
-        return Calendar.current.date(from: comps)
-    }
-
-    /// Tomorrow's real Fajr from tomorrow's timings (the scheduler
-    /// caches the whole horizon, tomorrow included), not today's
-    /// Fajr + 24h — the two differ by a minute or two most days and
-    /// the widget countdown showed the wrong one after Isha.
-    /// Nil when tomorrow is not cached yet; fetchTomorrowFajr fills it.
+    /// Tomorrow's real Fajr in the context's zone, from tomorrow's
+    /// timings — not today's Fajr + 24h.
     static func tomorrowFajrDate() -> Date? {
-        guard let tomorrow = Calendar.current.date(
-            byAdding: .day, value: 1, to: Date()),
-              let fajr = cachedTimings(date: tomorrow)?["Fajr"]
+        guard let context = PrayerContext.current,
+              let tomorrow = context.calendar.date(
+                  byAdding: .day, value: 1, to: Date()),
+              let fajr = cachedTimings(date: tomorrow,
+                                       context: context)?["Fajr"]
         else { return nil }
-        return makeDate(day: tomorrow, time: fajr)
+        return context.prayerTime(fajr, day: tomorrow)
     }
     static func fetchTomorrowFajr(completion: @escaping (Date?) -> Void) {
-        guard let tomorrow = Calendar.current.date(
-            byAdding: .day, value: 1, to: Date()) else {
+        guard let context = PrayerContext.current,
+              let tomorrow = context.calendar.date(
+                  byAdding: .day, value: 1, to: Date()) else {
             completion(nil); return
         }
-        fetchTimings(date: tomorrow) { timings in
+        fetchTimings(date: tomorrow, context: context) { timings in
+            guard PrayerContext.current == context else {
+                completion(nil); return
+            }
             completion(timings?["Fajr"].flatMap {
-                makeDate(day: tomorrow, time: $0)
+                context.prayerTime($0, day: tomorrow)
             })
         }
     }
