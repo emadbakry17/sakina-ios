@@ -66,10 +66,10 @@ struct Provider: TimelineProvider {
     func placeholder(in context: Context) -> PrayerEntry {
         let now = Date()
         let sample: [(String, String, String, Int)] = [
-            ("Fajr", "الفجر", "5:20", -360), ("Sunrise", "الشروق", "6:40", -280),
-            ("Dhuhr", "الظهر", "12:00", 60), ("Asr", "العصر", "3:15", 255),
-            ("Maghrib", "المغرب", "5:10", 370), ("Isha", "العشاء", "6:40", 460)]
-        var entry = PrayerEntry(date: now, nextName: "الظهر", nextTime: "12:00",
+            ("Fajr", "الفجر", "5:20 ص", -360), ("Sunrise", "الشروق", "6:40 ص", -280),
+            ("Dhuhr", "الظهر", "12:00 م", 60), ("Asr", "العصر", "3:15 م", 255),
+            ("Maghrib", "المغرب", "5:10 م", 370), ("Isha", "العشاء", "6:40 م", 460)]
+        var entry = PrayerEntry(date: now, nextName: "الظهر", nextTime: "12:00 م",
                                 nextDate: now.addingTimeInterval(3600),
                                 times: sample.map {
                                     PrayerTime(key: $0.0, name: $0.1, time: $0.2,
@@ -78,52 +78,104 @@ struct Provider: TimelineProvider {
         return entry
     }
 
+    /// Real entry with no invented times, for network failure with no
+    /// cache. The sample placeholder is only for the widget gallery;
+    /// it used to be served as if real whenever the fetch failed.
+    func unavailableEntry() -> PrayerEntry {
+        var entry = PrayerEntry(
+            date: Date(), nextName: "غير متاحة", nextTime: "—", nextDate: nil,
+            times: prayerOrder.map {
+                PrayerTime(key: $0.0, name: $0.1, time: "—", date: nil) })
+        snapshot(into: &entry)
+        return entry
+    }
+
     func getSnapshot(in context: Context, completion: @escaping (PrayerEntry) -> Void) {
-        fetch { completion($0.first ?? placeholder(in: context)) }
+        if context.isPreview { completion(placeholder(in: context)); return }
+        fetch { completion($0.first ?? self.unavailableEntry()) }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PrayerEntry>) -> Void) {
         fetch { entries in
-            let list = entries.isEmpty ? [placeholder(in: context)] : entries
-            let refresh = list.first?.nextDate ?? Date().addingTimeInterval(3600)
-            completion(Timeline(entries: list, policy: .after(refresh.addingTimeInterval(60))))
+            if entries.isEmpty {
+                // Retry soon instead of pinning fake times for an hour.
+                completion(Timeline(entries: [self.unavailableEntry()],
+                                    policy: .after(Date().addingTimeInterval(900))))
+                return
+            }
+            // Reload just after the next prayer (as before) and never
+            // later than just after midnight, so the new day's times
+            // replace yesterday's even when the next prayer is
+            // tomorrow's Fajr. The entries themselves already cross
+            // midnight with tomorrow's real times, so a deferred
+            // reload still shows the right day and Fajr.
+            let now = Date()
+            let midnight = Calendar.current.date(
+                byAdding: .day, value: 1,
+                to: Calendar.current.startOfDay(for: now))
+                ?? now.addingTimeInterval(3600)
+            let afterPrayer = (entries.first?.nextDate
+                               ?? now.addingTimeInterval(3600))
+                .addingTimeInterval(60)
+            completion(Timeline(entries: entries,
+                                policy: .after(min(afterPrayer,
+                                                   midnight.addingTimeInterval(60)))))
         }
     }
 
     func fetch(completion: @escaping ([PrayerEntry]) -> Void) {
         let group = DispatchGroup()
-        var fetchedTimes: [PrayerTime] = []
+        let lock = NSLock()
+        var todayTimes: [PrayerTime] = []
+        var tomorrowTimes: [PrayerTime] = []
         var artwork: Data? = nil
 
-        group.enter()
-        guard let url = SakinaLocation.timingsURL(date: Date(), method: 4) else {
-            completion([]); return
-        }
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            defer { group.leave() }
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let d = json["data"] as? [String: Any],
-                  let t = d["timings"] as? [String: String] else { return }
-            let now = Date()
-            fetchedTimes = prayerOrder.map { key, arabic in
-                let raw = String((t[key] ?? "").split(separator: " ").first ?? "")
-                return PrayerTime(key: key, name: arabic, time: raw,
-                                  date: Self.dateToday(raw, from: now))
+        // Today AND tomorrow, through the scheduler's own fetch: same
+        // app location (prayerCoordinate), method and school the app
+        // uses, same per-day cache as offline fallback, never invented
+        // sample times. Tomorrow is what makes the midnight entry and
+        // tomorrow's Fajr real instead of today + 24h.
+        let now = Date()
+        let tomorrow = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: Calendar.current.startOfDay(for: now)) ?? now
+        func fetchDay(_ day: Date, into slot: @escaping ([PrayerTime]) -> Void) {
+            group.enter()
+            PrayerScheduler.fetchTimings(date: day) { t in
+                defer { group.leave() }
+                guard let t else { return }
+                let mapped = prayerOrder.map { key, arabic -> PrayerTime in
+                    let raw = String((t[key] ?? "").split(separator: " ").first ?? "")
+                    return PrayerTime(key: key, name: arabic,
+                                      time: SakinaNotify.fmt12(raw),
+                                      date: Self.date(on: day, hhmm: raw))
+                }
+                // A partial/garbled payload is a failure, not a schedule.
+                if mapped.allSatisfy({ $0.date != nil }) {
+                    lock.lock(); slot(mapped); lock.unlock()
+                }
             }
-        }.resume()
+        }
+        fetchDay(now) { todayTimes = $0 }
+        fetchDay(tomorrow) { tomorrowTimes = $0 }
 
         if let art = SakinaState.current?.artwork, let artURL = URL(string: art) {
             group.enter()
-            URLSession.shared.dataTask(with: artURL) { data, _, _ in
-                artwork = data
+            var artRequest = URLRequest(url: artURL)
+            artRequest.timeoutInterval = 15
+            URLSession.shared.dataTask(with: artRequest) { data, response, _ in
+                if (response as? HTTPURLResponse)?.statusCode == 200,
+                   let data, data.count < 2_000_000 {
+                    artwork = data
+                }
                 group.leave()
             }.resume()
         }
 
         group.notify(queue: .main) {
-            guard !fetchedTimes.isEmpty else { completion([]); return }
-            var entries = Self.entries(from: fetchedTimes, now: Date())
+            guard !todayTimes.isEmpty else { completion([]); return }
+            var entries = Self.entries(today: todayTimes,
+                                       tomorrow: tomorrowTimes, now: Date())
             for i in entries.indices {
                 snapshot(into: &entries[i])
                 entries[i].artworkData = artwork
@@ -132,31 +184,58 @@ struct Provider: TimelineProvider {
         }
     }
 
-    static func dateToday(_ hhmm: String, from now: Date) -> Date? {
+    // 12-hour display: SakinaNotify.fmt12 (Shared) is the one copy.
+
+    static func date(on day: Date, hhmm: String) -> Date? {
         let p = hhmm.split(separator: ":").compactMap { Int($0) }
-        guard p.count >= 2 else { return nil }
-        var c = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        guard p.count >= 2, (0...23).contains(p[0]), (0...59).contains(p[1])
+        else { return nil }
+        var c = Calendar.current.dateComponents([.year, .month, .day], from: day)
         c.hour = p[0]; c.minute = p[1]; c.second = 0
         return Calendar.current.date(from: c)
     }
 
-    static func entries(from times: [PrayerTime], now: Date) -> [PrayerEntry] {
-        let prayers = times.filter { $0.key != "Sunrise" }
+    /// Entries for now, each remaining prayer today, midnight itself
+    /// (tomorrow's list takes over), and tomorrow's prayers — so after
+    /// Isha the next prayer is tomorrow's real Fajr, and at midnight
+    /// the times list rolls to the new day even if the system defers
+    /// the reload. The last entry is tomorrow's Maghrib + 1s (next:
+    /// Isha); nothing is invented for the day after.
+    static func entries(today: [PrayerTime], tomorrow: [PrayerTime],
+                        now: Date) -> [PrayerEntry] {
+        let midnight = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: Calendar.current.startOfDay(for: now)) ?? now
+        let prayers = (today + tomorrow).filter { $0.key != "Sunrise" }
         func entry(at moment: Date) -> PrayerEntry {
+            // The list shown is the list of the day the moment is in.
+            let dayTimes = (moment >= midnight && !tomorrow.isEmpty)
+                ? tomorrow : today
             if let next = prayers.first(where: { ($0.date ?? .distantPast) > moment }) {
                 return PrayerEntry(date: moment, nextName: next.name, nextTime: next.time,
-                                   nextDate: next.date, times: times)
+                                   nextDate: next.date, times: dayTimes)
             }
-            let fajr = prayers.first
+            // Only when tomorrow could not be fetched at all: keep the
+            // old approximation until the midnight reload retries.
+            let fajr = today.first { $0.key == "Fajr" }
             return PrayerEntry(date: moment, nextName: fajr?.name ?? "الفجر",
                                nextTime: fajr?.time ?? "",
-                               nextDate: fajr?.date?.addingTimeInterval(86400), times: times)
+                               nextDate: fajr?.date.map {
+                                   Calendar.current.date(byAdding: .day, value: 1, to: $0)
+                                       ?? $0.addingTimeInterval(86400)
+                               },
+                               times: dayTimes)
         }
-        var result = [entry(at: now)]
+        var moments: [Date] = [now]
         for p in prayers {
-            if let d = p.date, d > now { result.append(entry(at: d.addingTimeInterval(1))) }
+            if let d = p.date, d > now { moments.append(d.addingTimeInterval(1)) }
         }
-        return result
+        moments.append(midnight)
+        // Drop the entry after tomorrow's Isha (its next prayer is a
+        // day we have not fetched) and keep chronological order.
+        let lastUseful = tomorrow.last { $0.key == "Isha" }?.date
+        moments = moments.filter { $0 <= (lastUseful ?? .distantFuture) }
+        return Array(Set(moments)).sorted().map(entry(at:))
     }
 }
 
@@ -957,11 +1036,304 @@ struct CombinedWidget: Widget {
 @main
 struct SakinaWidgetBundle: WidgetBundle {
     var body: some Widget {
+        TodayTasksWidget()
         PrayerAdhanWidget()
         MediaPlayerWidget()
         CombinedWidget()
         NextPrayerWidget()
         AllTimesWidget()
         ResumeWidget()
+    }
+}
+
+// MARK: - 7) مهام اليوم (interactive checks, no need to open Sakina)
+
+struct TodayTasksEntry: TimelineEntry {
+    let date: Date
+    let done: Set<String>
+    let salawat: Int
+    var doneCount: Int { done.count }
+}
+
+struct TodayTasksProvider: TimelineProvider {
+    private func entry(at date: Date) -> TodayTasksEntry {
+        // load(for:) returns a fresh day for tomorrow, so the entry
+        // scheduled at midnight resets the checks by itself.
+        let state = SakinaTodayTasks.load(for: date)
+        return TodayTasksEntry(date: date, done: Set(state.done),
+                               salawat: state.salawat)
+    }
+    func placeholder(in context: Context) -> TodayTasksEntry { entry(at: Date()) }
+    func getSnapshot(in context: Context,
+                     completion: @escaping (TodayTasksEntry) -> Void) {
+        completion(entry(at: Date()))
+    }
+    func getTimeline(in context: Context,
+                     completion: @escaping (Timeline<TodayTasksEntry>) -> Void) {
+        let now = Date()
+        let midnight = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: Calendar.current.startOfDay(for: now))
+            ?? now.addingTimeInterval(3600)
+        // The midnight entry is a fresh day by itself (load(for:)
+        // returns empty checks for tomorrow), and the one after it
+        // keeps the rollover working even if the system defers the
+        // reload past a whole day. Reload is still asked for just
+        // after midnight.
+        let nextMidnight = Calendar.current.date(
+            byAdding: .day, value: 1, to: midnight)
+            ?? midnight.addingTimeInterval(86400)
+        completion(Timeline(entries: [entry(at: now), entry(at: midnight),
+                                      entry(at: nextMidnight)],
+                            policy: .after(midnight.addingTimeInterval(60))))
+    }
+}
+
+/// Short forms for the medium widget's narrow cells only. Every word
+/// of the full label is kept (the ﷺ ligature is the only drop, and
+/// the accessibility label always carries the full name), so nothing
+/// is cut mid-word: each label wraps to two lines instead.
+private let taskShortLabels: [String: String] = [
+    "fajr": "الفجر", "dhuhr": "الظهر", "asr": "العصر",
+    "maghrib": "المغرب", "isha": "العشاء",
+    "morning": "أذكار الصباح", "evening": "أذكار المساء",
+    "listen": "هدف الاستماع", "mushaf": "ورد المصحف",
+    "salawat": "الصلاة على النبي",
+]
+
+private struct TaskCheckButton: View {
+    enum Mode { case cell, row, compactRow }
+    let entry: TodayTasksEntry
+    let key: String
+    var mode: Mode = .row
+    private var done: Bool { entry.done.contains(key) }
+    private var fullLabel: String { SakinaTodayTasks.labels[key] ?? key }
+    private var checkIcon: some View {
+        Image(systemName: done ? "checkmark.circle.fill" : "circle")
+            .foregroundColor(done ? gold : cream.opacity(0.55))
+    }
+    private var salawatCount: some View {
+        Text("\(min(entry.salawat, 100))/100")
+            .font(.system(size: 9, weight: .semibold)).monospacedDigit()
+            .foregroundColor(gold).lineLimit(1)
+    }
+    var body: some View {
+        // NOTE: the toggle intent (Shared) flips the state, calls
+        // PrayerScheduler.scheduleAll() and reloads timelines, but
+        // scheduleAll() is fire-and-forget — Shared exposes no
+        // completion/async variant to await, so the intent cannot
+        // wait for rescheduling to finish from this file. Adding
+        // scheduleAll(completion:) in Shared is the missing piece.
+        Button(intent: SakinaToggleTodayTaskIntent(task: key)) {
+            Group {
+                switch mode {
+                case .cell:
+                    // Medium: 5 across, so each cell is ~60pt wide.
+                    // Icon (+ salawat count) on its own line, label
+                    // below on up to two centred lines at a fixed
+                    // size — Dynamic Type cannot push it out of the
+                    // widget, and no Arabic label is truncated.
+                    VStack(spacing: 2) {
+                        HStack(spacing: 3) {
+                            checkIcon.font(.system(size: 15))
+                            if key == "salawat" { salawatCount }
+                        }
+                        Text(taskShortLabels[key] ?? fullLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(2).minimumScaleFactor(0.8)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .padding(.horizontal, 2).padding(.vertical, 2)
+                case .row:
+                    // Large: two columns, full label on one line with
+                    // room to spare; salawat count under it.
+                    HStack(spacing: 7) {
+                        checkIcon.font(.title3)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(fullLabel)
+                                .font(.system(size: 15, weight: .semibold))
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                            if key == "salawat" {
+                                Text("\(min(entry.salawat, 100)) / 100")
+                                    .font(.caption2).monospacedDigit()
+                                    .foregroundColor(gold)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .padding(.horizontal, 10).padding(.vertical, 3)
+                case .compactRow:
+                    HStack(spacing: 6) {
+                        checkIcon.font(.callout)
+                        Text(fullLabel)
+                            .font(.caption2).bold()
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                        if key == "salawat" { salawatCount }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 7).padding(.vertical, 6)
+                }
+            }
+            .foregroundColor(done ? cream.opacity(0.55) : cream)
+            .background(done ? cream.opacity(0.08) : cream.opacity(0.14))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(fullLabel) \(done ? "اتعملت" : "لسه")")
+    }
+}
+
+struct TodayTasksView: View {
+    @Environment(\.widgetFamily) var family
+    var entry: TodayTasksEntry
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("مهام اليوم").font(.headline).foregroundColor(.white)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                Text("\(entry.doneCount) من ١٠\(entry.doneCount == 10 ? " · أحسنت" : "")")
+                    .font(.caption).foregroundColor(gold)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            }
+            Spacer(minLength: 4)
+            BrandMark()
+        }
+    }
+    /// One-line header for the medium widget, whose height has to
+    /// hold all ten tasks: title, count and brand share one row.
+    private var compactHeader: some View {
+        HStack(spacing: 6) {
+            Text("مهام اليوم")
+                .font(.system(size: 15, weight: .bold)).foregroundColor(.white)
+            Text("\(entry.doneCount) من ١٠\(entry.doneCount == 10 ? " · أحسنت" : "")")
+                .font(.system(size: 12, weight: .semibold)).foregroundColor(gold)
+            Spacer(minLength: 4)
+            BrandMark()
+        }
+        .lineLimit(1).minimumScaleFactor(0.85)
+    }
+    private var progress: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(cream.opacity(0.22))
+                Capsule().fill(gold)
+                    .frame(width: geo.size.width * CGFloat(entry.doneCount) / 10)
+            }
+        }
+        .frame(height: 5)
+    }
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryRectangular:
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("سكينة · مهام اليوم \(entry.doneCount)/١٠")
+                        .font(.caption2)
+                    ForEach(Array(SakinaTodayTasks.allKeys
+                        .filter { !entry.done.contains($0) }.prefix(3)), id: \.self) { key in
+                        Button(intent: SakinaToggleTodayTaskIntent(task: key)) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "circle")
+                                Text(SakinaTodayTasks.labels[key] ?? key)
+                                    .lineLimit(1).minimumScaleFactor(0.8)
+                            }.font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if entry.doneCount == 10 {
+                        Text("أحسنت، خلصت مهام اليوم ✓").font(.caption).bold()
+                    }
+                }
+                .widgetAccentable()
+            case .systemSmall:
+                ZStack {
+                    SakinaBackground()
+                    VStack(alignment: .leading, spacing: 7) {
+                        header
+                        progress
+                        ForEach(Array(SakinaTodayTasks.allKeys
+                            .filter { !entry.done.contains($0) }.prefix(3)), id: \.self) { key in
+                            TaskCheckButton(entry: entry, key: key, mode: .compactRow)
+                        }
+                        if entry.doneCount == 10 {
+                            Text("أحسنت، خلصت مهام اليوم ✓")
+                                .font(.caption).bold().foregroundColor(gold)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(13)
+                }
+            case .systemMedium:
+                // All ten, 5×2 cells. Budget at 338×158 with padding
+                // 10 (138 usable): header ~18 + progress 5 + rows
+                // ~36/~47 + gaps 16 ≈ 122 — fits without clipping
+                // the second row, and each ~59pt cell wraps its
+                // label to two lines.
+                ZStack {
+                    SakinaBackground()
+                    VStack(alignment: .leading, spacing: 4) {
+                        compactHeader
+                        progress
+                        HStack(spacing: 6) {
+                            ForEach(["fajr", "dhuhr", "asr", "maghrib", "isha"], id: \.self) { key in
+                                TaskCheckButton(entry: entry, key: key, mode: .cell)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            ForEach(["morning", "evening", "listen", "mushaf", "salawat"], id: \.self) { key in
+                                TaskCheckButton(entry: entry, key: key, mode: .cell)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10)
+                }
+            default: // large: every task, one tap each, two columns
+                // Ten full-width rows overflowed the large widget;
+                // 2 columns × 5 rows of ~44pt + header/progress/gaps
+                // ≈ 305 of 326 usable at 338×354, with the full
+                // Arabic label on one line in each ~151pt cell.
+                ZStack {
+                    SakinaBackground()
+                    VStack(alignment: .leading, spacing: 6) {
+                        header
+                        progress
+                        ForEach(0..<5, id: \.self) { row in
+                            HStack(spacing: 8) {
+                                TaskCheckButton(
+                                    entry: entry,
+                                    key: SakinaTodayTasks.allKeys[row], mode: .row)
+                                TaskCheckButton(
+                                    entry: entry,
+                                    key: SakinaTodayTasks.allKeys[row + 5], mode: .row)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(14)
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .sakinaContainerBackground(family: family)
+    }
+}
+
+struct TodayTasksWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SakinaTodayTasksWidget",
+                            provider: TodayTasksProvider()) {
+            TodayTasksView(entry: $0)
+        }
+        .configurationDisplayName("مهام اليوم")
+        .description("علّم على الصلوات والأذكار ووردك من الودجت على طول، من غير ما تفتح سكينة")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge,
+                            .accessoryRectangular])
+        .contentMarginsDisabled()
     }
 }
