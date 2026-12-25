@@ -4,6 +4,8 @@ import WebKit
 import UserNotifications
 import WidgetKit
 import AVFoundation
+import BackgroundTasks
+import AuthenticationServices
 
 @main
 struct SakinaApp: App {
@@ -42,8 +44,10 @@ final class DhikrSpeaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
         player?.play()
     }
     func speak(_ text: String) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = String(text.trimmingCharacters(
+            in: .whitespacesAndNewlines).prefix(1000))
         guard !t.isEmpty else { return }
+        player?.stop(); player = nil
         let session = AVAudioSession.sharedInstance()
         if savedSession == nil {
             savedSession = (session.category, session.mode, session.categoryOptions)
@@ -104,18 +108,27 @@ extension PrayerScheduler {
     /// scheduleAll() re-registers only its own two categories from
     /// Shared; re-register the full set right after so the dhikr
     /// category survives scheduling done through this file.
-    static func scheduleAllKeepingCategories() {
-        scheduleAll()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            registerCategoriesWithDhikr()
+    static func scheduleAllKeepingCategories(
+        completion: (() -> Void)? = nil) {
+        scheduleAll {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                registerCategoriesWithDhikr()
+                completion?()
+            }
         }
     }
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate,
                          UNUserNotificationCenterDelegate {
+    /// Daily background refresh that renews the adhan schedule, so
+    /// it no longer dies 5–7 days after the last app open (audit
+    /// C2). Must match BGTaskSchedulerPermittedIdentifiers and the
+    /// fetch background mode in project.yml.
+    static let refreshTaskID = "org.neocities.alsakina.sakina.refresh"
+
     func application(_ app: UIApplication, didFinishLaunchingWithOptions o: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Keep the launch path minimal: ask/schedule only after the first
+        // Keep the launch path minimal: schedule only after the first
         // frame, so nothing here can take the app down before it opens.
         // Without a delegate, iOS silently swallows notifications
         // (no banner, NO SOUND) while Sakina is in the foreground —
@@ -124,12 +137,69 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
         UNUserNotificationCenter.current().delegate = self
         // «تم» action on task/adhkar/adhan/salawat notifications.
         PrayerScheduler.registerCategoriesWithDhikr()
+        // Background refresh must be registered before launch ends.
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: Self.refreshTaskID, using: nil) {
+            [weak self] task in
+            self?.handleBackgroundRefresh(task)
+        }
+        Self.scheduleBackgroundRefresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            PrayerScheduler.requestAuthorization { granted in
-                if granted { PrayerScheduler.scheduleAllKeepingCategories() }
-            }
+            // NO automatic permission prompt at launch (audit high
+            // 20): an early unexplained prompt gets denied forever.
+            // Permission is requested only when the user explicitly
+            // enables a reminder or taps a test button. If already
+            // authorized, renew the schedule as before.
+            UNUserNotificationCenter.current()
+                .getNotificationSettings { settings in
+                    switch settings.authorizationStatus {
+                    case .authorized, .provisional, .ephemeral:
+                        PrayerScheduler.scheduleAllKeepingCategories()
+                    default:
+                        break
+                    }
+                }
         }
         return true
+    }
+
+    func applicationDidEnterBackground(_ app: UIApplication) {
+        Self.scheduleBackgroundRefresh()
+    }
+
+    /// Ask iOS for a refresh roughly a day out. BGAppRefreshTask is
+    /// discretionary (and never runs after a force-quit), so this is
+    /// paired with the horizon-warning notification in
+    /// PrayerScheduler: whichever path can run, the adhan renews or
+    /// the user is told to open Sakina before it stops.
+    static func scheduleBackgroundRefresh() {
+        let request = BGAppRefreshTaskRequest(identifier: refreshTaskID)
+        request.earliestBeginDate = Date().addingTimeInterval(20 * 3600)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    private func handleBackgroundRefresh(_ task: BGTask) {
+        // Chain the next daily refresh first, whatever happens below.
+        Self.scheduleBackgroundRefresh()
+        // setTaskCompleted must be called exactly once, including
+        // from the expiration handler racing the schedule completion.
+        let lock = NSLock()
+        var completed = false
+        func complete(_ success: Bool) {
+            lock.lock()
+            if completed { lock.unlock(); return }
+            completed = true
+            lock.unlock()
+            task.setTaskCompleted(success: success)
+        }
+        task.expirationHandler = { complete(false) }
+        // scheduleAll itself no-ops when notifications are not
+        // authorized, and timings are cache-first, so this fits the
+        // background budget. Categories re-register inside.
+        PrayerScheduler.scheduleAllKeepingCategories {
+            SakinaWidgetKinds.reloadPrayer()
+            complete(true)
+        }
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -175,40 +245,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate,
             SakinaTodayTasks.markDone(key,
                                       taskDate: info["taskDate"] as? String)
         } else { completionHandler(); return }
-        PrayerScheduler.scheduleAllKeepingCategories()
-        WidgetCenter.shared.reloadAllTimelines()
-        // scheduleAll() is async (prayer-times fetch + re-adding
-        // requests) and has no completion API in Shared. Calling the
-        // completion handler immediately lets iOS suspend us before
-        // the reschedule lands, so wait until the pending set is
-        // stable across two samples (capped, so we never hold the
-        // background slot indefinitely), then complete exactly once.
-        Self.waitForScheduleToSettle(completionHandler)
-    }
-    private static func waitForScheduleToSettle(
-        _ completion: @escaping () -> Void) {
-        let deadline = Date().addingTimeInterval(15)
-        var lastIDs: [String]? = nil
-        var stableSamples = 0
-        func sample() {
-            UNUserNotificationCenter.current()
-                .getPendingNotificationRequests { pending in
-                    let ids = pending.map(\.identifier).sorted()
-                    if ids == lastIDs { stableSamples += 1 }
-                    else { stableSamples = 0; lastIDs = ids }
-                    // ~1s of stability after at least one change, or
-                    // the cap — whichever comes first.
-                    if stableSamples >= 2 || Date() >= deadline {
-                        DispatchQueue.main.async { completion() }
-                    } else {
-                        DispatchQueue.global().asyncAfter(
-                            deadline: .now() + 0.5) { sample() }
-                    }
-                }
+        // scheduleAll has a real completion now: hold the background
+        // slot until the reschedule actually lands (the old polling
+        // settle-wait could finish before a slow timings fetch).
+        PrayerScheduler.scheduleAllKeepingCategories {
+            SakinaWidgetKinds.reloadTasks()
+            completionHandler()
         }
-        // Give scheduleAll a head start so we do not sample the
-        // pre-reschedule set and call it stable.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { sample() }
     }
 }
 
@@ -245,22 +288,46 @@ struct ContentView: View {
                     }
                 },
                 onFail: {
-                    // Only the first load drives the splash; a later
-                    // navigation failure must not resurrect it.
-                    guard splashPhase == .loading else { return }
+                    // Main-frame site failure (offline, HTTP error):
+                    // the splash's failed state IS the offline
+                    // screen, with retry — whether it is the first
+                    // load or a later navigation. The coordinator
+                    // only reports main-frame site failures here, so
+                    // a subresource or external-auth failure never
+                    // covers a working page.
                     splashPhase = .failed
                 })
             .ignoresSafeArea()
             // Scheduling happens once, deferred, from AppDelegate —
             // not again here on the appearance path.
-            .onAppear { WidgetCenter.shared.reloadAllTimelines() }
+            .onAppear {
+                // Refresh widgets with the latest shared state, but
+                // at most every 15 minutes: every appearance used to
+                // burn the widget refresh budget.
+                let key = "sakina-last-widget-reload"
+                let last = UserDefaults.standard.double(forKey: key)
+                if Date().timeIntervalSince1970 - last > 900 {
+                    UserDefaults.standard.set(
+                        Date().timeIntervalSince1970, forKey: key)
+                    SakinaWidgetKinds.reload(
+                        SakinaWidgetKinds.prayer
+                            + [SakinaWidgetKinds.todayTasks])
+                }
+            }
             .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
             .onOpenURL { url in
+                // sakina:// is callable by any app: only the known
+                // widget actions are honoured, nothing else.
+                guard url.scheme == "sakina" else { return }
                 // Adhan settings are native (per-prayer + adhkar toggles);
                 // every other widget tap runs in the page, preserving the
                 // silent-open rule (the tap is the explicit press).
                 if url.host == "adhan" { showNotifySettings = true }
-                else if let host = url.host { pendingAction = host }
+                else if let host = url.host,
+                        ["resume", "playpause", "next", "prev",
+                         "shuffle", "repeat", "prayer"].contains(host) {
+                    pendingAction = host
+                }
             }
             .sheet(isPresented: $showNotifySettings) { NotifySettingsView() }
         if splashPhase != .done {
@@ -359,6 +426,9 @@ struct WebView: UIViewRepresentable {
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.allowsBackForwardNavigationGestures = true
         wv.navigationDelegate = context.coordinator
+        // target=_blank / window.open go through the coordinator's
+        // navigation policy instead of dying silently.
+        wv.uiDelegate = context.coordinator
         context.coordinator.webView = wv
         context.coordinator.observeProgress(of: wv)
         wv.load(URLRequest(url: url))
@@ -369,8 +439,8 @@ struct WebView: UIViewRepresentable {
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             if reloadToken > 0 {
-                // Splash retry: fresh load of the home page.
-                context.coordinator.pageLoaded = false
+                // Splash/offline retry: fresh load of the home page.
+                context.coordinator.resetForReload()
                 UIApplication.shared.isIdleTimerDisabled = false
                 uiView.stopLoading()
                 uiView.load(URLRequest(url: url))
@@ -382,12 +452,18 @@ struct WebView: UIViewRepresentable {
         // View gone => wake lock gone, always.
         UIApplication.shared.isIdleTimerDisabled = false
         coordinator.stopObservingProgress()
+        coordinator.cancelWakeLock()
         uiView.stopLoading()
         uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(forName: "sakinaNative")
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler,
-                             CLLocationManagerDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
+                             WKScriptMessageHandler,
+                             CLLocationManagerDelegate,
+                             ASWebAuthenticationPresentationContextProviding {
         // Bridge: mirror the page player's current track/position into the
         // shared App Group so widget AudioPlaybackIntents can play/pause/next
         // natively WITHOUT opening the app.
@@ -515,7 +591,8 @@ struct WebView: UIViewRepresentable {
             '<button class="proto-chip" data-native-btn="testPrePrayer">تجربة تنبيه قبل الصلاة</button></div>'+
             (st.salawat>0&&st.salawatNext?'<p class="proto-small">التذكير الجاي بالصلاة على النبي الساعة '+
               new Date(st.salawatNext*1000).toLocaleTimeString('ar-EG',{hour:'numeric',minute:'2-digit',hour12:true})+'</p>':'')+
-            ((st.notifyStatus==='denied'||st.notifyStatus==='soundOff')?'<p class="proto-small" style="color:#b3261e">إشعارات سكينة مقفولة من إعدادات الآيفون، فالأذان والصلاة على النبي مش هيوصلوا. فعّلها من الإعدادات ← الإشعارات ← Sakina.</p>':'');
+            ((st.notifyStatus==='denied'||st.notifyStatus==='soundOff')?'<p class="proto-small" style="color:#b3261e">إشعارات سكينة مقفولة من إعدادات الآيفون، فالأذان والصلاة على النبي مش هيوصلوا. فعّلها من الإعدادات ← الإشعارات ← Sakina.</p>':'')+
+            (st.notifyStatus==='notDetermined'?'<p class="proto-small">فعّل الأذان أو أي تذكير، أو دوس «تجربة الأذان»، عشان الآيفون يطلب إذن الإشعارات.</p>':'');
           el.innerHTML=html;
           el.querySelectorAll('[data-native]').forEach(function(inp){
             inp.addEventListener('change',function(){
@@ -605,24 +682,95 @@ struct WebView: UIViewRepresentable {
         document.addEventListener('loadedmetadata',send,true);
         document.addEventListener('timeupdate',sendThrottled,true);})();
         """
+        // MARK: Bridge input validation (audit C3)
+        //
+        // Every value from the page is untrusted, even from our own
+        // site (a compromised page must not crash or DoS the app):
+        // numbers must be finite and in range, strings and lists are
+        // capped, booleans must be real booleans. Anything invalid
+        // is rejected or clamped here, centrally, before it can
+        // reach UserDefaults, the widget, or a notification trigger.
+        enum BridgeInput {
+            static func bool(_ v: Any?) -> Bool? {
+                guard let v, CFGetTypeID(v as CFTypeRef)
+                        == CFBooleanGetTypeID() else { return nil }
+                return v as? Bool
+            }
+            static func double(_ v: Any?,
+                               in range: ClosedRange<Double>) -> Double? {
+                guard let n = v as? NSNumber,
+                      CFGetTypeID(n as CFTypeRef) != CFBooleanGetTypeID(),
+                      n.doubleValue.isFinite,
+                      range.contains(n.doubleValue) else { return nil }
+                return n.doubleValue
+            }
+            static func int(_ v: Any?,
+                            in range: ClosedRange<Int>) -> Int? {
+                guard let d = double(v, in: Double(range.lowerBound)
+                                        ... Double(range.upperBound))
+                else { return nil }
+                return Int(d)
+            }
+            static func string(_ v: Any?, max: Int) -> String? {
+                guard let str = v as? String else { return nil }
+                return String(str.prefix(max))
+            }
+            static func stringList(_ v: Any?, maxCount: Int,
+                                   maxLength: Int) -> [String] {
+                guard let raw = v as? [Any] else { return [] }
+                return raw.prefix(maxCount).compactMap {
+                    string($0, max: maxLength)
+                }
+            }
+            static func queue(_ v: Any?) -> [SakinaTrack] {
+                guard let raw = v as? [Any] else { return [] }
+                return raw.prefix(SakinaState.maxQueueCount)
+                    .compactMap { item -> SakinaTrack? in
+                        guard let item = item as? [String: Any],
+                              let url = string(item["url"], max: 2048),
+                              Coordinator.isWebURL(url)
+                        else { return nil }
+                        return SakinaTrack(
+                            title: string(item["title"], max: 300)
+                                ?? "سكينة",
+                            reciter: string(item["reciter"], max: 200)
+                                ?? "",
+                            url: url, artwork: nil)
+                    }
+            }
+        }
+
         func userContentController(_ c: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame,
                   message.frameInfo.request.url?.scheme == "https",
                   message.frameInfo.request.url?.host
                     == "alsakina.neocities.org",
-                  let b = message.body as? [String: Any] else { return }
-            switch b["type"] as? String {
+                  let b = message.body as? [String: Any],
+                  b.count <= 32 else { return }
+            switch BridgeInput.string(b["type"], max: 64) {
             case "wakeLock":
-                UIApplication.shared.isIdleTimerDisabled =
-                    (b["value"] as? Bool) ?? false
+                setWakeLock(BridgeInput.bool(b["value"]) ?? false)
                 return
             case "requestLocation":
                 requestNativeLocation(); return
             case "getNativeState":
                 pushNativeState(); return
+            case "googleSignIn":
+                // Explicit sign-in tap in the page: run OAuth in
+                // ASWebAuthenticationSession (Google blocks embedded
+                // WKWebView user agents). Inert until the page sends
+                // this with a Supabase authorize URL and Supabase
+                // allows the sakina://auth-callback redirect.
+                if let raw = BridgeInput.string(b["url"], max: 4096) {
+                    startGoogleSignIn(raw)
+                }
+                return
             case "testAdhan":
-                PrayerScheduler.testAdhan(); return
+                PrayerScheduler.requestAuthorization { _ in
+                    PrayerScheduler.testAdhan()
+                }
+                return
             case "testSalawat":
                 PrayerScheduler.requestAuthorization { _ in
                     PrayerScheduler.testSalawat()
@@ -639,7 +787,9 @@ struct WebView: UIViewRepresentable {
                 }
                 return
             case "nativeSetting":
-                applyNativeSetting(key: b["key"] as? String ?? "", value: b["value"])
+                guard let key = BridgeInput.string(b["key"], max: 64),
+                      !key.isEmpty else { return }
+                applyNativeSetting(key: key, value: b["value"])
                 return
             case "getPlaybackState":
                 pushPlaybackState(); return
@@ -647,64 +797,134 @@ struct WebView: UIViewRepresentable {
                 // Page playlist -> native queue, so widget next/prev and
                 // the in-app playlist are the same queue. Current track
                 // and position are untouched.
-                if let raw = b["queue"] as? [[String: Any]], !raw.isEmpty {
-                    let q = raw.compactMap { item -> SakinaTrack? in
-                        guard let url = item["url"] as? String,
-                              Coordinator.isWebURL(url)
-                        else { return nil }
-                        return SakinaTrack(title: item["title"] as? String ?? "سكينة",
-                                           reciter: item["reciter"] as? String ?? "",
-                                           url: url, artwork: nil)
-                    }
-                    if !q.isEmpty {
-                        SakinaState.queue = q
-                        let idx = (b["index"] as? NSNumber)?.intValue ?? 0
-                        SakinaState.index = min(max(0, idx), q.count - 1)
-                    }
+                let q = BridgeInput.queue(b["queue"])
+                if !q.isEmpty {
+                    if q != SakinaState.queue { SakinaState.queue = q }
+                    let idx = BridgeInput.int(
+                        b["index"], in: 0...SakinaState.maxQueueCount) ?? 0
+                    SakinaState.index = min(idx, q.count - 1)
                 }
                 return
             case "nativeControl":
                 handleNativeControl(b); return
             default: break
             }
-            // While native owns playback the page mirrors it; its paused
-            // web-audio sync must not overwrite the live native state.
+            // Playback sync (no type): while native owns playback the
+            // page mirrors it; its paused web-audio sync must not
+            // overwrite the live native state.
             if SakinaState.nativeActive { return }
-            guard let url = b["url"] as? String,
-                  Coordinator.isWebURL(url) else { return }
-            let artwork = b["artwork"] as? String
-            let track = SakinaTrack(title: b["title"] as? String ?? "سكينة",
-                                    reciter: b["reciter"] as? String ?? "", url: url,
-                                    artwork: (artwork?.isEmpty == false) ? artwork : nil)
-            let playing = b["playing"] as? Bool ?? false
+            guard let url = BridgeInput.string(b["url"], max: 2048),
+                  Coordinator.isWebURL(url),
+                  let position = BridgeInput.double(
+                    b["position"], in: 0...SakinaState.maxTrackSeconds),
+                  let duration = BridgeInput.double(
+                    b["duration"], in: 0...SakinaState.maxTrackSeconds)
+            else { return }
+            let artwork = BridgeInput.string(b["artwork"], max: 2048)
+            let track = SakinaTrack(
+                title: BridgeInput.string(b["title"], max: 300) ?? "سكينة",
+                reciter: BridgeInput.string(b["reciter"], max: 200) ?? "",
+                url: url,
+                artwork: (artwork?.isEmpty == false
+                    && URL(string: artwork ?? "")?.scheme == "https")
+                    ? artwork : nil)
+            let playing = BridgeInput.bool(b["playing"]) ?? false
             let changed = track.title != lastTitle || playing != lastPlaying
             lastTitle = track.title; lastPlaying = playing
-            var webQueue: [SakinaTrack]? = nil
-            if let raw = b["queue"] as? [[String: Any]], !raw.isEmpty {
-                let q = raw.compactMap { item -> SakinaTrack? in
-                    guard let url = item["url"] as? String,
-                          Coordinator.isWebURL(url)
-                    else { return nil }
-                    return SakinaTrack(title: item["title"] as? String ?? "سكينة",
-                                       reciter: item["reciter"] as? String ?? "",
-                                       url: url, artwork: nil)
-                }
-                if !q.isEmpty { webQueue = q }
-            }
-            SakinaState.save(track: track, queue: webQueue,
-                             position: b["position"] as? Double ?? 0,
+            let webQueue = BridgeInput.queue(b["queue"])
+            SakinaState.save(track: track,
+                             queue: webQueue.isEmpty ? nil : webQueue,
+                             position: position,
                              playing: playing,
-                             duration: b["duration"] as? Double ?? 0)
-            if changed { WidgetCenter.shared.reloadAllTimelines() }
+                             duration: duration)
+            if changed { SakinaWidgetKinds.reloadPlayer() }
         }
         static func isWebURL(_ value: String) -> Bool {
-            guard let url = URL(string: value) else { return false }
+            guard value.count <= 2048, let url = URL(string: value)
+            else { return false }
             return url.scheme == "https" || url.scheme == "http"
         }
+
+        // MARK: Wake lock (capped)
+        private var wakeLockWork: DispatchWorkItem?
+        /// Reading wake lock with a hard 2-hour cap: a page that
+        /// forgets to release it (or is compromised) cannot keep the
+        /// screen on forever. Re-requesting resets the cap.
+        func setWakeLock(_ on: Bool) {
+            wakeLockWork?.cancel(); wakeLockWork = nil
+            guard on, UIApplication.shared.applicationState == .active
+            else {
+                UIApplication.shared.isIdleTimerDisabled = false
+                return
+            }
+            UIApplication.shared.isIdleTimerDisabled = true
+            let work = DispatchWorkItem {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            wakeLockWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 2 * 3600, execute: work)
+        }
+        func cancelWakeLock() {
+            wakeLockWork?.cancel(); wakeLockWork = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+
+        // MARK: Google sign-in via ASWebAuthenticationSession
+        private var authSession: ASWebAuthenticationSession?
+        /// Only a Supabase authorize URL for the Google provider may
+        /// open the system auth sheet; the callback must come back
+        /// on our own scheme and is handed to the page, which owns
+        /// exchanging it (PKCE verifier lives in the page). Until
+        /// the page adopts this and Supabase allows
+        /// sakina://auth-callback, the in-page flow is untouched.
+        func startGoogleSignIn(_ raw: String) {
+            guard let url = URL(string: raw), url.scheme == "https",
+                  let host = url.host, host.hasSuffix(".supabase.co"),
+                  url.path == "/auth/v1/authorize",
+                  let comps = URLComponents(url: url,
+                                            resolvingAgainstBaseURL: false),
+                  comps.queryItems?.contains(where: {
+                      $0.name == "provider" && $0.value == "google"
+                  }) == true
+            else { return }
+            let session = ASWebAuthenticationSession(
+                url: url, callbackURLScheme: "sakina") {
+                [weak self] callback, _ in
+                guard let self, let callback,
+                      callback.scheme == "sakina",
+                      callback.host == "auth-callback" else { return }
+                self.webView?.callAsyncJavaScript(
+                    "if (window.__sakinaAuthCallback) " +
+                    "window.__sakinaAuthCallback(url)",
+                    arguments: ["url": callback.absoluteString],
+                    in: nil, in: .page, completionHandler: nil)
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            authSession = session
+            session.start()
+        }
+        func presentationAnchor(
+            for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+            webView?.window
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                    .first?.windows.first
+                ?? ASPresentationAnchor()
+        }
+
         var parent: WebView
         weak var webView: WKWebView?
         var pageLoaded = false
         var lastReloadToken = 0
+        /// Offline/splash retry: the next load must re-report
+        /// readiness, or the retry screen would never leave.
+        func resetForReload() {
+            pageLoaded = false
+            readyReported = false
+            cancelWakeLock()
+        }
         private var progressObservation: NSKeyValueObservation?
         private var readyReported = false
         func observeProgress(of wv: WKWebView) {
@@ -762,7 +982,7 @@ struct WebView: UIViewRepresentable {
                     name: name, object: nil)
             }
         }
-        @objc private func appBackgrounded() { Self.resetWakeLock() }
+        @objc private func appBackgrounded() { cancelWakeLock() }
         @objc private func playbackChanged() {
             DispatchQueue.main.async { [weak self] in self?.pushPlaybackState() }
         }
@@ -773,6 +993,15 @@ struct WebView: UIViewRepresentable {
             // Pick up مهام اليوم checks made from the widget or a
             // notification action while Sakina was in the background.
             pushNativeState()
+            // The page may still be booting (cold open from the
+            // widget) when the first push lands, before its
+            // __sakinaNativePlayback handler exists — push once more
+            // shortly after so the mini player always appears.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                [weak self] in
+                self?.pushPlaybackState()
+                self?.pushNativeState()
+            }
         }
 
         // MARK: Native location (When In Use only, on explicit tap)
@@ -807,13 +1036,31 @@ struct WebView: UIViewRepresentable {
         }
         func locationManager(_ manager: CLLocationManager,
                              didUpdateLocations locations: [CLLocation]) {
-            guard let loc = locations.last else { return }
+            // Reject invalid fixes: non-finite/out-of-range
+            // coordinates or a negative/absurd accuracy radius.
+            guard let loc = locations.last,
+                  loc.coordinate.latitude.isFinite,
+                  loc.coordinate.longitude.isFinite,
+                  (-90...90).contains(loc.coordinate.latitude),
+                  (-180...180).contains(loc.coordinate.longitude),
+                  loc.horizontalAccuracy >= 0,
+                  loc.horizontalAccuracy <= 10_000 else {
+                if locationPending {
+                    locationPending = false
+                    sendLocationError(code: 2, message:
+                        "ما قدرتش أحدد موقعك، اختر مدينة يدويًا")
+                }
+                return
+            }
             locationPending = false
-            let lat = loc.coordinate.latitude, lng = loc.coordinate.longitude
+            // Rounded (~11 m) before it is stored or handed to the
+            // page; prayer times need nowhere near GPS precision.
+            let lat = SakinaLocation.rounded(loc.coordinate.latitude)
+            let lng = SakinaLocation.rounded(loc.coordinate.longitude)
             SakinaLocation.save(latitude: lat, longitude: lng)
             // Adhan schedule + widgets now follow the user's real city.
             PrayerScheduler.scheduleAllKeepingCategories()
-            WidgetCenter.shared.reloadAllTimelines()
+            SakinaWidgetKinds.reloadPrayer()
             pushNativeState()
             CLGeocoder().reverseGeocodeLocation(loc) { [weak self] places, _ in
                 guard let city = places?.first?.locality else { return }
@@ -934,156 +1181,247 @@ struct WebView: UIViewRepresentable {
                 completionHandler: nil)
         }
         func applyNativeSetting(key: String, value: Any?) {
+            // Permission is requested only when this call *changes* a
+            // reminder from off to on — an explicit user enable. The
+            // page re-syncs identical settings on every load; that
+            // must never prompt (audit high 20).
             var needsAuthorization = false
             switch key {
             case "adhanMaster":
-                SakinaNotify.adhanMaster = value as? Bool ?? true
+                guard let on = BridgeInput.bool(value) else { return }
+                if on, !SakinaNotify.adhanMaster {
+                    needsAuthorization = true
+                }
+                SakinaNotify.adhanMaster = on
             case "adhanMuezzin":
-                // Page re-syncs on every load; rescheduling happens
-                // below, and is a no-op cost when unchanged.
-                if SakinaNotify.adhanMuezzin == (value as? String) { return }
-                SakinaNotify.adhanMuezzin = value as? String
-            case "adhkar-morning":
-                SakinaNotify.setAdhkar("morning", value as? Bool ?? true)
-            case "adhkar-evening":
-                SakinaNotify.setAdhkar("evening", value as? Bool ?? true)
+                let muezzin = BridgeInput.string(value, max: 64)
+                if SakinaNotify.adhanMuezzin == muezzin { return }
+                SakinaNotify.adhanMuezzin = muezzin
+            case "adhkar-morning", "adhkar-evening":
+                guard let on = BridgeInput.bool(value) else { return }
+                let kind = key.hasSuffix("morning") ? "morning" : "evening"
+                if on, !SakinaNotify.adhkarOn(kind) {
+                    needsAuthorization = true
+                }
+                SakinaNotify.setAdhkar(kind, on)
             case "adhkarTime-morning", "adhkarTime-evening":
                 let kind = key.hasSuffix("morning") ? "morning" : "evening"
-                let parts = (value as? String ?? "").split(separator: ":")
-                    .compactMap { Int($0) }
-                if parts.count == 2 {
-                    SakinaNotify.setAdhkarTime(kind, hour: parts[0], minute: parts[1])
+                let parts = (BridgeInput.string(value, max: 8) ?? "")
+                    .split(separator: ":").compactMap { Int($0) }
+                if parts.count == 2, (0...23).contains(parts[0]),
+                   (0...59).contains(parts[1]) {
+                    SakinaNotify.setAdhkarTime(kind, hour: parts[0],
+                                               minute: parts[1])
                 }
             case "salawat":
-                SakinaNotify.salawatInterval =
-                    (value as? NSNumber)?.intValue ?? 0
+                guard let v = BridgeInput.int(value, in: 0...180),
+                      SakinaNotify.salawatChoices.contains(v)
+                else { return }
+                if v > 0, SakinaNotify.salawatInterval == 0 {
+                    needsAuthorization = true
+                }
+                SakinaNotify.salawatInterval = v
             case "prePrayerMinutes":
-                SakinaNotify.prePrayerMinutes =
-                    (value as? NSNumber)?.intValue ?? 0
+                guard let v = BridgeInput.int(value, in: 0...30),
+                      SakinaNotify.prePrayerChoices.contains(v)
+                else { return }
+                if v > 0, SakinaNotify.prePrayerMinutes == 0 {
+                    needsAuthorization = true
+                }
+                SakinaNotify.prePrayerMinutes = v
                 // Mirror back into the page setting so both stay one value.
                 mirrorPrePrayerToPage()
             case "prayerSettings":
-                if let o = value as? [String: Any] {
-                    let pre = (o["pre"] as? NSNumber)?.intValue ?? 0
-                    let lat = (o["lat"] as? NSNumber)?.doubleValue ?? 0
-                    let lon = (o["lon"] as? NSNumber)?.doubleValue ?? 0
-                    let method = (o["method"] as? NSNumber)?.intValue ?? 4
-                    let school = (o["school"] as? NSNumber)?.intValue ?? 0
-                    let city = o["city"] as? String
-                    // The page syncs on every load, including with its
-                    // built-in default city (Riyadh) before the user
-                    // picks anything there. That default must never
-                    // overwrite a real location the app already saved
-                    // (native fix / earlier explicit pick): keep the
-                    // saved coordinate+city and take only
-                    // pre/method/school from such a sync. An explicit
-                    // non-default city pick still wins, as does any
-                    // pick when the app has nothing saved yet.
-                    var effLat = lat, effLon = lon, effCity = city
-                    let incomingValid = (-90...90).contains(lat) &&
-                        (-180...180).contains(lon) && !(lat == 0 && lon == 0)
-                    let nearRiyadh = abs(lat - 24.7136) < 0.5 &&
-                        abs(lon - 46.6753) < 0.5
-                    let cityName = (city ?? "").trimmingCharacters(
-                        in: .whitespaces)
-                    let looksDefault = !incomingValid || cityName.isEmpty ||
-                        (nearRiyadh && ["الرياض", "Riyadh", "riyadh"]
-                            .contains(cityName))
-                    let explicitCity = (o["explicitCity"] as? Bool) ?? false
-                    if looksDefault, !explicitCity,
-                       let saved = SakinaLocation.coordinate {
-                        effLat = saved.latitude
-                        effLon = saved.longitude
-                        effCity = SakinaLocation.city
-                    }
-                    let changed = pre != SakinaNotify.prePrayerMinutes ||
-                        method != SakinaLocation.prayerMethod ||
-                        school != SakinaLocation.prayerSchool ||
-                        abs(effLat - (SakinaLocation.prayerCoordinate?.latitude ?? 0)) > 0.0001 ||
-                        abs(effLon - (SakinaLocation.prayerCoordinate?.longitude ?? 0)) > 0.0001
-                    SakinaNotify.prePrayerMinutes = pre
-                    SakinaLocation.savePrayerSettings(
-                        latitude: effLat, longitude: effLon, city: effCity,
-                        method: method, school: school)
-                    if !changed {
-                        // Page re-syncs on every load; don't reschedule
-                        // (or re-push state) when nothing actually moved.
-                        return
-                    }
+                guard let o = value as? [String: Any], o.count <= 16
+                else { return }
+                // Invalid/missing fields fall back to safe defaults
+                // (0 coordinate = looksDefault below, which keeps any
+                // saved location) rather than rejecting the sync.
+                let preRaw = BridgeInput.int(o["pre"], in: 0...30) ?? 0
+                let pre = SakinaNotify.prePrayerChoices.contains(preRaw)
+                    ? preRaw : 0
+                let lat = BridgeInput.double(o["lat"], in: -90...90) ?? 0
+                let lon = BridgeInput.double(o["lon"], in: -180...180) ?? 0
+                let method = BridgeInput.int(o["method"], in: 0...20) ?? 4
+                let school = BridgeInput.int(o["school"], in: 0...1) ?? 0
+                let city = BridgeInput.string(o["city"], max: 100)
+                // The page syncs on every load, including with its
+                // built-in default city (Riyadh) before the user
+                // picks anything there. That default must never
+                // overwrite a real location the app already saved
+                // (native fix / earlier explicit pick): keep the
+                // saved coordinate+city and take only
+                // pre/method/school from such a sync. An explicit
+                // non-default city pick still wins, as does any
+                // pick when the app has nothing saved yet.
+                var effLat = lat, effLon = lon, effCity = city
+                let incomingValid = !(lat == 0 && lon == 0)
+                let nearRiyadh = abs(lat - 24.7136) < 0.5 &&
+                    abs(lon - 46.6753) < 0.5
+                let cityName = (city ?? "").trimmingCharacters(
+                    in: .whitespaces)
+                let looksDefault = !incomingValid || cityName.isEmpty ||
+                    (nearRiyadh && ["الرياض", "Riyadh", "riyadh"]
+                        .contains(cityName))
+                let explicitCity = BridgeInput.bool(o["explicitCity"])
+                    ?? false
+                if looksDefault, !explicitCity,
+                   let saved = SakinaLocation.coordinate {
+                    effLat = saved.latitude
+                    effLon = saved.longitude
+                    effCity = SakinaLocation.city
+                }
+                let changed = pre != SakinaNotify.prePrayerMinutes ||
+                    method != SakinaLocation.prayerMethod ||
+                    school != SakinaLocation.prayerSchool ||
+                    abs(effLat - (SakinaLocation.prayerCoordinate?.latitude ?? 0)) > 0.0001 ||
+                    abs(effLon - (SakinaLocation.prayerCoordinate?.longitude ?? 0)) > 0.0001
+                if pre > 0, SakinaNotify.prePrayerMinutes == 0, changed {
+                    needsAuthorization = true
+                }
+                SakinaNotify.prePrayerMinutes = pre
+                SakinaLocation.savePrayerSettings(
+                    latitude: effLat, longitude: effLon, city: effCity,
+                    method: method, school: school)
+                if !changed {
+                    // Page re-syncs on every load; don't reschedule
+                    // (or re-push state) when nothing actually moved.
+                    return
                 }
             case "todayTasksReminders":
-                SakinaNotify.todayTasksReminders = value as? Bool ?? false
-                if SakinaNotify.todayTasksReminders { needsAuthorization = true }
+                guard let on = BridgeInput.bool(value) else { return }
+                if on, !SakinaNotify.todayTasksReminders {
+                    needsAuthorization = true
+                }
+                SakinaNotify.todayTasksReminders = on
             case "todayTasksDone":
                 // Legacy page sync: union only — a page load must
                 // never erase a widget/notification check.
+                guard let v = BridgeInput.string(value, max: 500)
+                else { return }
                 let before = SakinaTodayTasks.load()
-                SakinaTodayTasks.mergeLegacyDone(value as? String ?? "")
+                SakinaTodayTasks.mergeLegacyDone(v)
                 if SakinaTodayTasks.load() == before { return }
             case "todayTasksState":
                 // Explicit full state from the page, last-write-wins
                 // by millisecond timestamp (see SakinaTodayTasks).
-                guard let o = value as? [String: Any] else { return }
+                guard let o = value as? [String: Any], o.count <= 16,
+                      let date = BridgeInput.string(o["date"], max: 10),
+                      let salawat = BridgeInput.int(o["salawat"],
+                                                    in: 0...1000),
+                      let updatedAt = BridgeInput.double(
+                        o["updatedAt"], in: 0...4_102_444_800_000)
+                else { return }
                 let before = SakinaTodayTasks.load()
                 SakinaTodayTasks.applyWebState(
-                    date: o["date"] as? String ?? "",
-                    done: o["done"] as? [String] ?? [],
-                    salawat: (o["salawat"] as? NSNumber)?.intValue ?? 0,
-                    updatedAt: (o["updatedAt"] as? NSNumber)?.doubleValue ?? 0)
-                if SakinaTodayTasks.load() == before { return }
-            case "smartWird":
-                // الورد اليومي: amount/time/progress from the page;
-                // scheduleAll below re-times the closed-app reminder.
-                guard let o = value as? [String: Any] else { return }
-                var clean: [String: Any] = [:]
-                clean["date"] = o["date"] as? String ?? ""
-                clean["remind"] = o["remind"] as? Bool ?? false
-                clean["time"] = o["time"] as? String ?? "20:00"
-                clean["unit"] = o["unit"] as? String ?? "pages"
-                clean["amount"] = (o["amount"] as? NSNumber)?.doubleValue ?? 5
-                clean["targetPages"] = (o["targetPages"] as? NSNumber)?.intValue ?? 5
-                clean["readPages"] = (o["readPages"] as? NSNumber)?.intValue ?? 0
-                clean["done"] = o["done"] as? Bool ?? false
-                clean["updatedAt"] = (o["updatedAt"] as? NSNumber)?.doubleValue ?? 0
-                if NSDictionary(dictionary: SakinaNotify.smartWird)
-                    .isEqual(to: clean) { return }
-                SakinaNotify.smartWird = clean
-                if clean["remind"] as? Bool == true { needsAuthorization = true }
-            case "customAdhkar":
-                if let json = value as? String,
-                   let data = json.data(using: .utf8),
-                   let list = try? JSONDecoder().decode(
-                       [SakinaNotify.CustomDhikr].self, from: data) {
-                    // Cap at 20 and repair duplicate/empty ids before
-                    // saving, so notification identifiers
-                    // (custom-dhikr-<id>) can never collide.
-                    let clean = CustomAdhkarSanitizer.sanitize(list)
-                    if clean != SakinaNotify.customAdhkar {
-                        SakinaNotify.customAdhkar = clean
-                        PrayerScheduler.scheduleAllKeepingCategories()
+                    date: date,
+                    done: BridgeInput.stringList(o["done"], maxCount: 20,
+                                                 maxLength: 32),
+                    salawat: salawat, updatedAt: updatedAt)
+                if SakinaTodayTasks.load() == before {
+                    // Rejected as stale (widget/notification check is
+                    // newer): push the native state back so the page
+                    // corrects itself instead of staying out of sync
+                    // with the widget until the next foreground.
+                    if before.updatedAt > updatedAt {
+                        pushNativeState()
                     }
                     return
                 }
+            case "smartWird":
+                // الورد اليومي: amount/time/progress from the page;
+                // scheduleAll below re-times the closed-app reminder.
+                guard let o = value as? [String: Any], o.count <= 16
+                else { return }
+                var clean: [String: Any] = [:]
+                clean["date"] = BridgeInput.string(o["date"], max: 10)
+                    ?? ""
+                clean["remind"] = BridgeInput.bool(o["remind"]) ?? false
+                let time = BridgeInput.string(o["time"], max: 8)
+                    ?? "20:00"
+                let timeParts = time.split(separator: ":")
+                    .compactMap { Int($0) }
+                clean["time"] = (timeParts.count == 2
+                    && (0...23).contains(timeParts[0])
+                    && (0...59).contains(timeParts[1]))
+                    ? time : "20:00"
+                clean["unit"] = BridgeInput.string(o["unit"], max: 32)
+                    ?? "pages"
+                clean["amount"] = BridgeInput.double(
+                    o["amount"], in: 0...100_000) ?? 5
+                clean["targetPages"] = BridgeInput.int(
+                    o["targetPages"], in: 0...10_000) ?? 5
+                clean["readPages"] = BridgeInput.int(
+                    o["readPages"], in: 0...10_000) ?? 0
+                clean["done"] = BridgeInput.bool(o["done"]) ?? false
+                clean["updatedAt"] = BridgeInput.double(
+                    o["updatedAt"], in: 0...4_102_444_800_000) ?? 0
+                if NSDictionary(dictionary: SakinaNotify.smartWird)
+                    .isEqual(to: clean) { return }
+                let wasReminding = SakinaNotify.smartWirdRemind
+                SakinaNotify.smartWird = clean
+                if clean["remind"] as? Bool == true, !wasReminding {
+                    needsAuthorization = true
+                }
+            case "customAdhkar":
+                guard let json = BridgeInput.string(value, max: 100_000),
+                      let data = json.data(using: .utf8),
+                      let list = try? JSONDecoder().decode(
+                        [SakinaNotify.CustomDhikr].self, from: data)
+                else { return }
+                // Cap at 20 and repair duplicate/empty ids before
+                // saving, so notification identifiers
+                // (custom-dhikr-<id>) can never collide.
+                let clean = CustomAdhkarSanitizer.sanitize(list)
+                if clean != SakinaNotify.customAdhkar {
+                    let hadEnabled = SakinaNotify.customAdhkar
+                        .contains(where: \.enabled)
+                    SakinaNotify.customAdhkar = clean
+                    if clean.contains(where: \.enabled), !hadEnabled {
+                        PrayerScheduler.requestAuthorization { _ in
+                            PrayerScheduler
+                                .scheduleAllKeepingCategories()
+                        }
+                    } else {
+                        PrayerScheduler.scheduleAllKeepingCategories()
+                    }
+                }
+                return
             case "playPresetDhikr":
-                DhikrSpeaker.shared.playPreset(value as? String)
+                DhikrSpeaker.shared.playPreset(
+                    BridgeInput.string(value, max: 64))
                 return
             case "salawatVoice":
-                SakinaNotify.salawatVoice =
-                    (value as? NSNumber)?.intValue ?? 1
+                guard let v = BridgeInput.int(value, in: 1...4)
+                else { return }
+                SakinaNotify.salawatVoice = v
             default:
                 if key.hasPrefix("adhan-") {
-                    SakinaNotify.setAdhan(String(key.dropFirst(6)),
-                                          value as? Bool ?? true)
+                    let prayer = String(key.dropFirst(6))
+                    guard SakinaNotify.prayers.contains(
+                            where: { $0.0 == prayer }),
+                          let on = BridgeInput.bool(value)
+                    else { return }
+                    if on, !SakinaNotify.rawAdhanOn(prayer) {
+                        needsAuthorization = true
+                    }
+                    SakinaNotify.setAdhan(prayer, on)
+                } else {
+                    return
                 }
             }
-            if needsAuthorization || SakinaNotify.prePrayerMinutes > 0 {
+            if needsAuthorization {
                 PrayerScheduler.requestAuthorization { _ in
                     PrayerScheduler.scheduleAllKeepingCategories()
                 }
             } else {
                 PrayerScheduler.scheduleAllKeepingCategories()
             }
-            WidgetCenter.shared.reloadAllTimelines()
+            SakinaWidgetKinds.reloadPrayer()
+            if key == "todayTasksReminders" || key == "smartWird"
+                || key == "todayTasksState" || key == "todayTasksDone" {
+                SakinaWidgetKinds.reloadTasks()
+            }
             pushNativeState()
         }
         /// Native playback state for the web mirror: current track,
@@ -1117,35 +1455,170 @@ struct WebView: UIViewRepresentable {
                 in: nil, in: .page, completionHandler: nil)
         }
         func handleNativeControl(_ b: [String: Any]) {
-            let action = b["action"] as? String ?? ""
+            guard let action = BridgeInput.string(b["action"], max: 32)
+            else { return }
+            let position = BridgeInput.double(
+                b["position"], in: 0...SakinaState.maxTrackSeconds)
+            let delta = BridgeInput.double(
+                b["delta"],
+                in: -SakinaState.maxTrackSeconds
+                    ... SakinaState.maxTrackSeconds)
+            let index = BridgeInput.int(
+                b["index"], in: 0...SakinaState.maxQueueCount)
             Task { @MainActor in
                 switch action {
                 case "seek":
-                    NativePlayer.shared.seek(
-                        to: (b["position"] as? NSNumber)?.doubleValue ?? 0)
+                    if let position {
+                        NativePlayer.shared.seek(to: position)
+                    }
                 case "seekBy":
-                    NativePlayer.shared.seek(
-                        to: SakinaState.livePosition +
-                            ((b["delta"] as? NSNumber)?.doubleValue ?? 0))
+                    if let delta {
+                        NativePlayer.shared.seek(
+                            to: SakinaState.livePosition + delta)
+                    }
                 case "queueIndex":
-                    NativePlayer.shared.playQueueIndex(
-                        (b["index"] as? NSNumber)?.intValue ?? 0)
-                default:
+                    if let index {
+                        NativePlayer.shared.playQueueIndex(index)
+                    }
+                case "playpause", "resume", "next", "prev",
+                     "shuffle", "repeat", "stop":
                     NativePlayer.shared.handle(action)
+                default:
+                    return
                 }
                 pushPlaybackState()
             }
         }
+        // MARK: Navigation policy (audit high 17/18)
+        //
+        // The app is one site. Main-frame navigation stays on
+        // alsakina.neocities.org (plus the auth hosts the current
+        // in-page Google flow redirects through); external links
+        // open in Safari instead of trapping the user in a web view
+        // with no chrome; target=_blank/window.open follow the same
+        // rule instead of dying; non-web schemes go to the system.
+        static func isSiteURL(_ url: URL) -> Bool {
+            url.scheme == "https"
+                && url.host == "alsakina.neocities.org"
+        }
+        static func isAuthURL(_ url: URL) -> Bool {
+            guard url.scheme == "https", let host = url.host
+            else { return false }
+            return host == "accounts.google.com"
+                || host.hasSuffix(".supabase.co")
+        }
+        private func openExternally(_ url: URL) {
+            UIApplication.shared.open(url)
+        }
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy)
+                        -> Void) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel); return
+            }
+            let scheme = url.scheme ?? ""
+            if ["tel", "mailto", "sms"].contains(scheme) {
+                openExternally(url)
+                decisionHandler(.cancel); return
+            }
+            if scheme == "about" || scheme == "blob" || scheme == "data" {
+                // Only as subframe/about:blank plumbing, never as a
+                // main-frame page replacing Sakina.
+                decisionHandler(navigationAction.targetFrame?.isMainFrame
+                    == true && scheme != "about" ? .cancel : .allow)
+                return
+            }
+            guard scheme == "https" || scheme == "http" else {
+                decisionHandler(.cancel); return
+            }
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame
+                ?? true
+            if !isMainFrame {
+                // Embeds: https only (ATS would block http anyway).
+                decisionHandler(scheme == "https" ? .allow : .cancel)
+                return
+            }
+            if scheme == "http", url.host == "alsakina.neocities.org",
+               var comps = URLComponents(url: url,
+                                         resolvingAgainstBaseURL: false) {
+                comps.scheme = "https"
+                if let secure = comps.url {
+                    webView.load(URLRequest(url: secure))
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            if Self.isSiteURL(url) || Self.isAuthURL(url) {
+                if navigationAction.targetFrame == nil {
+                    // target=_blank to our own site/auth: load here.
+                    webView.load(navigationAction.request)
+                    decisionHandler(.cancel)
+                } else {
+                    decisionHandler(.allow)
+                }
+                return
+            }
+            // External main-frame link (incl. target=_blank): Safari.
+            openExternally(url)
+            decisionHandler(.cancel)
+        }
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy)
+                        -> Void) {
+            // An HTTP error page from our site is not the app:
+            // cancel and show the offline/retry screen instead of
+            // rendering a 404/500 as if it were Sakina.
+            if navigationResponse.isForMainFrame,
+               let http = navigationResponse.response
+                   as? HTTPURLResponse,
+               http.statusCode >= 400,
+               let url = http.url, Self.isSiteURL(url) {
+                decisionHandler(.cancel)
+                pageLoaded = false
+                parent.onFail()
+                return
+            }
+            decisionHandler(.allow)
+        }
+        /// window.open: same policy as target=_blank, never a
+        /// second unmanaged web view.
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                if Self.isSiteURL(url) || Self.isAuthURL(url) {
+                    webView.load(navigationAction.request)
+                } else if url.scheme == "https" || url.scheme == "http"
+                    || ["tel", "mailto", "sms"].contains(url.scheme ?? "") {
+                    openExternally(url)
+                }
+            }
+            return nil
+        }
+        /// True when a navigation error is the main site failing
+        /// (offline screen), not an external/auth/subresource error.
+        private func isSiteFailure(_ error: Error) -> Bool {
+            let ns = error as NSError
+            if let failing = ns.userInfo[NSURLErrorFailingURLErrorKey]
+                as? URL {
+                return Self.isSiteURL(failing)
+            }
+            return webView?.url.map(Self.isSiteURL) ?? true
+        }
+
         func webView(_ webView: WKWebView,
                      didStartProvisionalNavigation navigation: WKNavigation!) {
             // A new navigation (reload / leaving reading) drops any
             // wake lock the previous page held.
-            Self.resetWakeLock()
+            cancelWakeLock()
             if !readyReported { parent.onProgress(0.05) }
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             pageLoaded = true
-            Self.resetWakeLock()
+            cancelWakeLock()
             pushNativeState()
             pushPlaybackState()
             if parent.pendingAction != nil { performWhenReady() }
@@ -1190,33 +1663,46 @@ struct WebView: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
                      withError error: Error) {
-            Self.resetWakeLock()
-            if !readyReported { parent.onFail() }
+            cancelWakeLock()
+            if isSiteFailure(error) { parent.onFail() }
         }
         func webView(_ webView: WKWebView,
                      didFailProvisionalNavigation navigation: WKNavigation!,
                      withError error: Error) {
-            Self.resetWakeLock()
+            cancelWakeLock()
             // -999 = cancelled (our own stopLoading on retry, or a
             // superseding navigation) — not a load failure.
             if (error as NSError).code == NSURLErrorCancelled { return }
-            if !readyReported { parent.onFail() }
+            if isSiteFailure(error) { parent.onFail() }
         }
         /// Runs the widget action by pressing the site's own controls, so the
         /// widget behaves exactly like the in-page player. If nothing is
         /// loaded yet, play/next/prev fall back to «استكمال آخر تلاوة».
+        private var performingAction: String?
         func performWhenReady() {
             let allowed = ["resume", "playpause", "next", "prev",
                            "shuffle", "repeat", "prayer", "adhan"]
             // Cold start from a widget: keep the action until didFinish
             // (which calls back here) instead of clearing it before the
             // page has loaded. Only an unknown action is dropped.
+            // updateUIView calls this on every SwiftUI update, so an
+            // in-flight guard + consuming the action before running
+            // the JS prevents the double press (play then pause)
+            // the old code could deliver (audit high 22).
+            guard performingAction == nil else { return }
             guard let action = parent.pendingAction else { return }
             guard allowed.contains(action) else {
                 parent.pendingAction = nil
                 return
             }
             guard pageLoaded, let webView else { return }
+            parent.pendingAction = nil
+            performingAction = action
+            attempts = 0
+            runWidgetAction(action, in: webView)
+        }
+        private func runWidgetAction(_ action: String,
+                                     in webView: WKWebView) {
             let js = """
             (function(){
               function click(id){var b=document.getElementById(id);
@@ -1244,18 +1730,29 @@ struct WebView: UIViewRepresentable {
               }
             })()
             """
-            webView.evaluateJavaScript(js) { [weak self] result, _ in
+            webView.evaluateJavaScript(js) { [weak self] result, error in
                 guard let self else { return }
-                if (result as? Bool) == true {
-                    DispatchQueue.main.async { self.parent.pendingAction = nil; self.attempts = 0 }
-                } else if self.attempts < 10 {
-                    // Controls may render late; retry a few times.
-                    self.attempts += 1
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                        if self?.parent.pendingAction != nil { self?.performWhenReady() }
+                DispatchQueue.main.async {
+                    // A JS error may mean the click already ran:
+                    // never retry it. Only an explicit false (no
+                    // control found, nothing clicked) retries while
+                    // controls render late.
+                    if error != nil || (result as? Bool) == true {
+                        self.performingAction = nil
+                        self.attempts = 0
+                    } else if self.attempts < 10 {
+                        self.attempts += 1
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 1) { [weak self] in
+                            guard let self, let wv = self.webView,
+                                  self.performingAction == action
+                            else { return }
+                            self.runWidgetAction(action, in: wv)
+                        }
+                    } else {
+                        self.performingAction = nil
+                        self.attempts = 0
                     }
-                } else {
-                    DispatchQueue.main.async { self.parent.pendingAction = nil; self.attempts = 0 }
                 }
             }
         }
@@ -1327,9 +1824,30 @@ struct NotifySettingsView: View {
             saveCustom()
         }
     }
-    func reschedule() {
-        PrayerScheduler.scheduleAllKeepingCategories()
-        WidgetCenter.shared.reloadAllTimelines()
+    /// explicitEnable = the user just turned a reminder ON in this
+    /// sheet: that (or a test button) is the only moment permission
+    /// is requested — never automatically at launch.
+    func reschedule(explicitEnable: Bool = false) {
+        if explicitEnable {
+            PrayerScheduler.requestAuthorization { _ in
+                PrayerScheduler.scheduleAllKeepingCategories()
+                SakinaWidgetKinds.reloadPrayer()
+            }
+        } else {
+            PrayerScheduler.scheduleAllKeepingCategories()
+            SakinaWidgetKinds.reloadPrayer()
+        }
+    }
+    @State private var adhkarTimeTask: Task<Void, Never>?
+    /// DatePicker wheels fire per minute-step: debounce the full
+    /// reschedule until the user settles on a time.
+    private func rescheduleDebounced() {
+        adhkarTimeTask?.cancel()
+        adhkarTimeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            reschedule()
+        }
     }
 
     var body: some View {
@@ -1338,12 +1856,15 @@ struct NotifySettingsView: View {
                 Section("بث الأذان") {
                     Toggle("الأذان وقت كل صلاة", isOn: $master)
                         .onChange(of: master) { _, v in
-                            SakinaNotify.adhanMaster = v; reschedule()
+                            SakinaNotify.adhanMaster = v
+                            reschedule(explicitEnable: v)
                         }
                     ForEach(SakinaNotify.prayers, id: \.0) { key, arabic in
                         Toggle("أذان \(arabic)", isOn: Binding(
                             get: { adhan[key] ?? true },
-                            set: { adhan[key] = $0; SakinaNotify.setAdhan(key, $0); reschedule() }))
+                            set: { adhan[key] = $0
+                                   SakinaNotify.setAdhan(key, $0)
+                                   reschedule(explicitEnable: $0) }))
                             .disabled(!master)
                     }
                     Picker("تنبيه قبل الصلاة", selection: $prePrayer) {
@@ -1355,17 +1876,18 @@ struct NotifySettingsView: View {
                     }
                     .onChange(of: prePrayer) { _, v in
                         SakinaNotify.prePrayerMinutes = v
-                        PrayerScheduler.requestAuthorization { _ in
-                            PrayerScheduler.scheduleAllKeepingCategories()
-                            WidgetCenter.shared.reloadAllTimelines()
-                        }
+                        reschedule(explicitEnable: v > 0)
                     }
                     Button("تجربة تنبيه قبل الصلاة (بعد ٥ ثواني)") {
                         PrayerScheduler.requestAuthorization { _ in
                             PrayerScheduler.testPrePrayer()
                         }
                     }
-                    Button("تجربة صوت الأذان (بعد ٥ ثواني)") { PrayerScheduler.testAdhan() }
+                    Button("تجربة صوت الأذان (بعد ٥ ثواني)") {
+                        PrayerScheduler.requestAuthorization { _ in
+                            PrayerScheduler.testAdhan()
+                        }
+                    }
                 }
                 Section("الصلاة على النبي ﷺ") {
                     Picker("تذكير كل", selection: $salawat) {
@@ -1379,7 +1901,8 @@ struct NotifySettingsView: View {
                         Text("٣ ساعات").tag(180)
                     }
                     .onChange(of: salawat) { _, v in
-                        SakinaNotify.salawatInterval = v; reschedule()
+                        SakinaNotify.salawatInterval = v
+                        reschedule(explicitEnable: v > 0)
                     }
                     Picker("الصوت", selection: $salawatVoice) {
                         Text("الصوت الحالي").tag(1)
@@ -1400,14 +1923,8 @@ struct NotifySettingsView: View {
                     Toggle("تذكيرات مهام اليوم", isOn: $todayTasks)
                         .onChange(of: todayTasks) { _, v in
                             SakinaNotify.todayTasksReminders = v
-                            if v {
-                                PrayerScheduler.requestAuthorization { _ in
-                                    PrayerScheduler.scheduleAllKeepingCategories()
-                                    WidgetCenter.shared.reloadAllTimelines()
-                                }
-                            } else {
-                                reschedule()
-                            }
+                            reschedule(explicitEnable: v)
+                            SakinaWidgetKinds.reloadTasks()
                         }
                 }
 
@@ -1429,7 +1946,14 @@ struct NotifySettingsView: View {
                             }
                             HStack {
                                 Toggle("مفعّل", isOn: $dhikr.enabled)
-                                    .onChange(of: dhikr.enabled) { _, _ in saveCustom() }
+                                    .onChange(of: dhikr.enabled) { _, v in
+                                        if v {
+                                            PrayerScheduler
+                                                .requestAuthorization { _ in
+                                                    saveCustom()
+                                                }
+                                        } else { saveCustom() }
+                                    }
                                 Picker("كل", selection: $dhikr.intervalMinutes) {
                                     ForEach(SakinaNotify.customDhikrChoices, id: \.self) { m in
                                         Text(m < 60 ? "\(m) دقيقة"
@@ -1465,7 +1989,9 @@ struct NotifySettingsView: View {
                                     id: UUID().uuidString, text: p.text,
                                     intervalMinutes: 60, enabled: true,
                                     preset: p.key))
-                                saveCustom()
+                                PrayerScheduler.requestAuthorization { _ in
+                                    saveCustom()
+                                }
                             }
                         }
                     }
@@ -1499,7 +2025,8 @@ struct NotifySettingsView: View {
                 Section("الأذكار") {
                     Toggle("أذكار الصباح", isOn: $morning)
                         .onChange(of: morning) { _, v in
-                            SakinaNotify.setAdhkar("morning", v); reschedule()
+                            SakinaNotify.setAdhkar("morning", v)
+                            reschedule(explicitEnable: v)
                         }
                     if morning {
                         DatePicker("وقت أذكار الصباح", selection: $morningTime,
@@ -1508,12 +2035,13 @@ struct NotifySettingsView: View {
                                 let c = Calendar.current.dateComponents([.hour, .minute], from: v)
                                 SakinaNotify.setAdhkarTime("morning", hour: c.hour ?? 6,
                                                            minute: c.minute ?? 0)
-                                reschedule()
+                                rescheduleDebounced()
                             }
                     }
                     Toggle("أذكار المساء", isOn: $evening)
                         .onChange(of: evening) { _, v in
-                            SakinaNotify.setAdhkar("evening", v); reschedule()
+                            SakinaNotify.setAdhkar("evening", v)
+                            reschedule(explicitEnable: v)
                         }
                     if evening {
                         DatePicker("وقت أذكار المساء", selection: $eveningTime,
@@ -1522,7 +2050,7 @@ struct NotifySettingsView: View {
                                 let c = Calendar.current.dateComponents([.hour, .minute], from: v)
                                 SakinaNotify.setAdhkarTime("evening", hour: c.hour ?? 17,
                                                            minute: c.minute ?? 0)
-                                reschedule()
+                                rescheduleDebounced()
                             }
                     }
                     Button("تجربة صوت الأذكار (بعد ٥ ثواني)") {
