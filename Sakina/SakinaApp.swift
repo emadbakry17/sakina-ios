@@ -419,6 +419,15 @@ struct WebView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.userContentController.add(context.coordinator, name: "sakinaNative")
+        // Capability marker the page reads before first paint to pick
+        // the shared-prayer / system-Google / native-sleep flows.
+        // Frozen, official origin only, set at document start so no
+        // page script can race or forge it.
+        cfg.userContentController.addUserScript(WKUserScript(source: """
+            if (location.origin === 'https://alsakina.neocities.org')
+              Object.defineProperty(window,'__sakinaCapabilities',{
+                value:Object.freeze({sharedPrayer:true,systemGoogle:true,nativeSleep:true})});
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(
             source: Coordinator.bridgeJS, injectionTime: .atDocumentEnd,
             forMainFrameOnly: true))
@@ -520,32 +529,11 @@ struct WebView: UIViewRepresentable {
         function escHtml(v){return String(v==null?'':v)
           .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
           .replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
-        function applySavedLocation(again){
+        function applySavedLocation(){
           if(!nativeState||!nativeState.location)return;
           var loc=nativeState.location;
           try{document.dispatchEvent(new CustomEvent('sakina-location',
-            {detail:{latitude:loc.lat,longitude:loc.lng,accuracy:0}}));}catch(e){}
-          var box=document.getElementById('proto-prayer')||document.getElementById('prayer');
-          if(!box||box.dataset.nativeLoc===String(loc.lat)+','+String(loc.lng))return;
-          box.dataset.nativeLoc=String(loc.lat)+','+String(loc.lng);
-          fetch('https://api.aladhan.com/v1/timings?latitude='+loc.lat+
-                '&longitude='+loc.lng+'&method='+(nativeState.prayerMethod||4)+
-                '&school='+(nativeState.prayerSchool||0))
-            .then(function(r){return r.json();})
-            .then(function(j){
-              var t=j&&j.data&&j.data.timings;if(!t)return;
-              var names=[['Fajr','الفجر'],['Sunrise','الشروق'],['Dhuhr','الظهر'],
-                         ['Asr','العصر'],['Maghrib','المغرب'],['Isha','العشاء']];
-              function fmt12(v){var m=String(v||'').match(/(\\d{1,2}):(\\d{2})/);
-                if(!m)return String(v||'');var h=+m[1]%24;
-                return (h%12||12)+':'+m[2]+' '+(h>=12?'م':'ص');}
-              var rows=names.map(function(n){
-                return '<tr><td>'+n[1]+'</td><td>'+escHtml(fmt12(t[n[0]]))+'</td></tr>';
-              }).join('');
-              box.innerHTML='<div class="proto-small">مواقيت '+
-                escHtml(loc.city||'موقعك الحالي')+'</div>'+
-                '<table class="proto-table">'+rows+'</table>';
-            }).catch(function(){});
+            {detail:{latitude:loc.lat,longitude:loc.lng,accuracy:0,zone:loc.zone}}));}catch(e){}
         }
         function row(label,inner){
           return '<label style="display:flex;align-items:center;justify-content:space-between;gap:.6rem;padding:.45rem 0;border-bottom:1px solid rgba(128,128,128,.18)">'+
@@ -612,47 +600,17 @@ struct WebView: UIViewRepresentable {
         var stl=document.createElement('style');
         stl.textContent='#bottom-nav [data-nav="prayer"] svg,#bottom-nav [data-nav="proto-prayer"] svg{width:26px!important;height:26px!important}';
         document.head.appendChild(stl);
-        // Pre-prayer reminder: the page's «تنبيه قبل الصلاة» choice lived
-        // only in localStorage and fired a web Notification (impossible
-        // in WKWebView / when closed), so it never reached iOS. Sync it
-        // — plus the picked city/method/madhhab — to the native
-        // scheduler, which now schedules real notifications.
-        var lastPrayerSig='';
-        function syncPrayerSettings(explicitCity){
-          try{
-            var raw=localStorage.getItem('sakina-prayer-v1');
-            if(!raw)return;
-            var o=JSON.parse(raw);if(!o)return;
-            var sig=[o.pre||0,o.lat,o.lon,o.method,o.school,o.city].join('|');
-            // An explicit city pick always syncs (even re-picking the
-            // default city); load/visibility syncs are deduped and
-            // flagged non-explicit so native never lets the page's
-            // default city overwrite the app's saved location.
-            if(sig===lastPrayerSig&&!explicitCity)return;lastPrayerSig=sig;
-            postNative({type:'nativeSetting',key:'prayerSettings',value:{
-              pre:parseInt(o.pre,10)||0,lat:+o.lat,lon:+o.lon,
-              city:o.city||'',method:parseInt(o.method,10)||4,
-              school:parseInt(o.school,10)||0,
-              explicitCity:!!explicitCity}});
-          }catch(e){}}
-        syncPrayerSettings(false);
-        document.addEventListener('change',function(e){
-          var id=e.target&&e.target.id;
-          if(id==='sp-pre'||id==='sp-city'||id==='sp-method'||id==='sp-school')
-            setTimeout(function(){
-              syncPrayerSettings(id==='sp-city');},0);},true);
-        // No permanent poll: re-sync when the page returns to view
-        // (covers changes made through any other control meanwhile).
+        // Prayer settings/times go through the sharedPrayer bridge
+        // (one PrayerContext for app+widget+notifications); the old
+        // prayerSettings sync is gone so a cached page cannot split
+        // the times. Leaving/hiding ends any reading wake lock; the
+        // page re-requests it when reading actually resumes.
         document.addEventListener('visibilitychange',function(){
-          if(!document.hidden)syncPrayerSettings();
-          // Leaving the page / hiding it ends any reading wake lock;
-          // the page re-requests it when reading actually resumes.
-          else postNative({type:'wakeLock',value:false});});
+          if(document.hidden)postNative({type:'wakeLock',value:false});});
         window.addEventListener('pagehide',function(){
           postNative({type:'wakeLock',value:false});});
         window.addEventListener('beforeunload',function(){
           postNative({type:'wakeLock',value:false});});
-        window.addEventListener('focus',syncPrayerSettings);
         postNative({type:'getNativeState'});
 
                 function send(){try{var a=document.getElementById('audio');if(!a)return;
@@ -756,6 +714,11 @@ struct WebView: UIViewRepresentable {
                 requestNativeLocation(); return
             case "getNativeState":
                 pushNativeState(); return
+            case "sharedPrayer":
+                prayerRequest(b); return
+            case "systemGoogleLogin":
+                beginGoogleLogin(b["url"] as? String)
+                return
             case "googleSignIn":
                 // Explicit sign-in tap in the page: run OAuth in
                 // ASWebAuthenticationSession (Google blocks embedded
@@ -868,6 +831,213 @@ struct WebView: UIViewRepresentable {
         func cancelWakeLock() {
             wakeLockWork?.cancel(); wakeLockWork = nil
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+
+        // MARK: Shared prayer context + system Google (1.2.4)
+
+        private var prayerGeneration = 0
+        private static func isOfficialPage(_ url: URL?) -> Bool {
+            guard let url else { return false }
+            return url.scheme == "https"
+                && url.host == "alsakina.neocities.org"
+                && (url.port == nil || url.port == 443)
+                && url.user == nil && url.password == nil
+        }
+        private func callOfficialPage(_ function: String,
+                                      value: [String: Any]) {
+            guard let webView, Self.isOfficialPage(webView.url)
+            else { return }
+            webView.callAsyncJavaScript(
+                "if (window.\(function)) window.\(function)(state)",
+                arguments: ["state": value], in: nil, in: .page,
+                completionHandler: nil)
+        }
+
+        /// The page's one prayer request: it sends its pick
+        /// (manual city / gps / unset + method/school/pre), native
+        /// stores the single PrayerContext and replies with the same
+        /// timings the widget and notifications will use. Guarded by
+        /// hasSharedContainer: without the App Group there is no
+        /// shared context to promise (fail "group").
+        private func prayerRequest(_ b: [String: Any]) {
+            guard let requestID = b["requestID"] as? String,
+                  requestID.count <= 20,
+                  let settings = b["settings"] as? [String: Any],
+                  settings.count <= 16,
+                  let source = BridgeInput.string(
+                      settings["source"], max: 16),
+                  ["manual", "gps", "unset"].contains(source)
+            else { return }
+            prayerGeneration += 1
+            let generation = prayerGeneration
+            func fail(_ reason: String) {
+                callOfficialPage("__sakinaSharedPrayer", value: [
+                    "requestID": requestID, "reason": reason])
+            }
+            guard SakinaShared.hasSharedContainer else {
+                fail("group"); return
+            }
+            let preRaw = BridgeInput.int(settings["pre"], in: 0...30) ?? 0
+            let pre = SakinaNotify.prePrayerChoices.contains(preRaw)
+                ? preRaw : 0
+            let preChanged = SakinaNotify.prePrayerMinutes != pre
+            let needsAuthorization = pre > 0
+                && SakinaNotify.prePrayerMinutes == 0
+            SakinaNotify.prePrayerMinutes = pre
+            let method = BridgeInput.int(settings["method"], in: 0...20) ?? 4
+            let school = BridgeInput.int(settings["school"], in: 0...1) ?? 0
+            var context: PrayerContext?
+            if source == "gps",
+               let coordinate = SakinaLocation.coordinate,
+               let tz = SakinaLocation.timeZoneID {
+                context = PrayerContext.make(
+                    source: source, latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    city: SakinaLocation.city ?? "موقعي الحالي",
+                    zone: tz, method: method, school: school)
+            } else if source == "manual",
+                      let lat = BridgeInput.double(
+                          settings["latitude"], in: -90...90),
+                      let lon = BridgeInput.double(
+                          settings["longitude"], in: -180...180),
+                      let city = BridgeInput.string(
+                          settings["city"], max: 100),
+                      let zone = BridgeInput.string(
+                          settings["zone"], max: 64) {
+                context = PrayerContext.make(
+                    source: source, latitude: lat, longitude: lon,
+                    city: city, zone: zone,
+                    method: method, school: school)
+            }
+            let changed = PrayerContext.update(context)
+            if changed || preChanged {
+                SakinaWidgetKinds.reloadPrayer()
+                if needsAuthorization {
+                    PrayerScheduler.requestAuthorization { _ in
+                        PrayerScheduler.scheduleAllKeepingCategories()
+                    }
+                } else {
+                    PrayerScheduler.scheduleAllKeepingCategories()
+                }
+            }
+            guard let context else {
+                fail(source == "unset" ? "unset" : "location")
+                return
+            }
+            let now = Date(), day = context.civilDate(now)
+            let tomorrow = context.calendar.date(
+                byAdding: .day, value: 1, to: now)
+            let hadCache = PrayerScheduler.cachedTimings(
+                date: now, context: context) != nil
+            func row(_ key: String, _ raw: String,
+                     _ date: Date) -> [String: Any]? {
+                guard let stamp = context.prayerTime(raw, day: date)
+                else { return nil }
+                let time = String(raw.split(separator: " ").first ?? "")
+                return ["key": key, "time": time,
+                        "epoch": stamp.timeIntervalSince1970]
+            }
+            PrayerScheduler.fetchTimings(date: now, context: context) {
+                [weak self] timings in
+                func send(_ fajr: [String: Any]?) {
+                    DispatchQueue.main.async {
+                        guard let self,
+                              self.prayerGeneration == generation,
+                              PrayerContext.current == context
+                        else { return }
+                        guard let timings else { fail("network"); return }
+                        let today = PrayerScheduler.orderedPrayerKeys
+                            .compactMap { key in
+                                timings[key].flatMap {
+                                    row(key, $0, now)
+                                }
+                            }
+                        var payload: [String: Any] = [
+                            "requestID": requestID, "day": day,
+                            "city": context.city, "zone": context.zone,
+                            "today": today, "cached": hadCache]
+                        if let fajr { payload["tomorrowFajr"] = fajr }
+                        self.callOfficialPage(
+                            "__sakinaSharedPrayer", value: payload)
+                    }
+                }
+                guard timings != nil, let tomorrow else {
+                    send(nil); return
+                }
+                PrayerScheduler.fetchTimings(date: tomorrow,
+                                             context: context) { t in
+                    send(t?["Fajr"].flatMap {
+                        row("Fajr", $0, tomorrow)
+                    })
+                }
+            }
+        }
+
+        /// System Google login (capabilities.systemGoogle): strict
+        /// Supabase authorize URL only, PKCE S256, code handed back
+        /// to the page via __sakinaNativeGoogleResult. The legacy
+        /// googleSignIn flow below stays for older cached pages.
+        private func beginGoogleLogin(_ text: String?) {
+            guard authSession == nil else { return }
+            guard let urlText = text, urlText.count < 4000,
+                  let u = URLComponents(string: urlText),
+                  u.scheme == "https",
+                  u.host == "yxwfrcxnojaybskdtzvu.supabase.co",
+                  u.port == nil, u.user == nil, u.password == nil,
+                  u.fragment == nil,
+                  u.path == "/auth/v1/authorize", let url = u.url
+            else {
+                callOfficialPage("__sakinaNativeGoogleResult", value: [:])
+                return
+            }
+            let args = u.queryItems ?? []
+            func value(_ key: String) -> String? {
+                let matches = args.filter { $0.name == key }
+                return matches.count == 1 ? matches[0].value : nil
+            }
+            guard value("provider") == "google",
+                  value("redirect_to") == "sakina://auth-callback",
+                  value("code_challenge_method")?.lowercased() == "s256",
+                  let challenge = value("code_challenge"),
+                  (43...128).contains(challenge.count)
+            else {
+                callOfficialPage("__sakinaNativeGoogleResult", value: [:])
+                return
+            }
+            let session = ASWebAuthenticationSession(
+                url: url, callbackURLScheme: "sakina") {
+                [weak self] callback, _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.authSession = nil
+                    var result: [String: Any] = [:]
+                    if let callback,
+                       let c = URLComponents(
+                           url: callback, resolvingAgainstBaseURL: false),
+                       c.scheme == "sakina", c.host == "auth-callback",
+                       c.path.isEmpty, c.user == nil,
+                       c.password == nil, c.port == nil,
+                       c.fragment == nil {
+                        let items = c.queryItems ?? []
+                        let codes = items.filter { $0.name == "code" }
+                        if !items.contains(where: { $0.name == "error" }),
+                           codes.count == 1,
+                           let code = codes[0].value, !code.isEmpty,
+                           code.count < 1024 {
+                            result["code"] = code
+                        }
+                    }
+                    self.callOfficialPage(
+                        "__sakinaNativeGoogleResult", value: result)
+                }
+            }
+            session.presentationContextProvider = self
+            session.prefersEphemeralWebBrowserSession = false
+            authSession = session
+            if !session.start() {
+                authSession = nil
+                callOfficialPage("__sakinaNativeGoogleResult", value: [:])
+            }
         }
 
         // MARK: Google sign-in via ASWebAuthenticationSession
@@ -1063,8 +1233,17 @@ struct WebView: UIViewRepresentable {
             SakinaWidgetKinds.reloadPrayer()
             pushNativeState()
             CLGeocoder().reverseGeocodeLocation(loc) { [weak self] places, _ in
-                guard let city = places?.first?.locality else { return }
-                SakinaLocation.save(latitude: lat, longitude: lng, city: city)
+                guard let place = places?.first,
+                      let timezone = place.timeZone,
+                      let latest = SakinaLocation.coordinate,
+                      latest.latitude == lat,
+                      latest.longitude == lng else { return }
+                // City + loc-timezone: the zone the gps
+                // PrayerContext is built from on the next
+                // sharedPrayer request.
+                SakinaLocation.save(latitude: lat, longitude: lng,
+                                    city: place.locality,
+                                    zone: timezone.identifier)
                 self?.pushNativeState()
             }
             let acc = max(loc.horizontalAccuracy, 0)
@@ -1129,7 +1308,8 @@ struct WebView: UIViewRepresentable {
             ]
             if let c = SakinaLocation.coordinate {
                 state["location"] = ["lat": c.latitude, "lng": c.longitude,
-                                     "city": SakinaLocation.city ?? ""]
+                                     "city": SakinaLocation.city ?? "",
+                                     "zone": SakinaLocation.timeZoneID ?? ""]
             }
             if let next = SakinaNotify.salawatNextFire {
                 state["salawatNext"] = next.timeIntervalSince1970
@@ -1151,11 +1331,8 @@ struct WebView: UIViewRepresentable {
                     // A slower earlier push must not overwrite a newer one.
                     guard let self,
                           generation == self.nativeStateGeneration else { return }
-                    self.webView?.callAsyncJavaScript(
-                        "if (window.__sakinaNativeState) " +
-                        "window.__sakinaNativeState(state)",
-                        arguments: ["state": enriched],
-                        in: nil, in: .page, completionHandler: nil)
+                    self.callOfficialPage("__sakinaNativeState",
+                                          value: enriched)
                 }
             }
         }
@@ -1232,62 +1409,9 @@ struct WebView: UIViewRepresentable {
                 // Mirror back into the page setting so both stay one value.
                 mirrorPrePrayerToPage()
             case "prayerSettings":
-                guard let o = value as? [String: Any], o.count <= 16
-                else { return }
-                // Invalid/missing fields fall back to safe defaults
-                // (0 coordinate = looksDefault below, which keeps any
-                // saved location) rather than rejecting the sync.
-                let preRaw = BridgeInput.int(o["pre"], in: 0...30) ?? 0
-                let pre = SakinaNotify.prePrayerChoices.contains(preRaw)
-                    ? preRaw : 0
-                let lat = BridgeInput.double(o["lat"], in: -90...90) ?? 0
-                let lon = BridgeInput.double(o["lon"], in: -180...180) ?? 0
-                let method = BridgeInput.int(o["method"], in: 0...20) ?? 4
-                let school = BridgeInput.int(o["school"], in: 0...1) ?? 0
-                let city = BridgeInput.string(o["city"], max: 100)
-                // The page syncs on every load, including with its
-                // built-in default city (Riyadh) before the user
-                // picks anything there. That default must never
-                // overwrite a real location the app already saved
-                // (native fix / earlier explicit pick): keep the
-                // saved coordinate+city and take only
-                // pre/method/school from such a sync. An explicit
-                // non-default city pick still wins, as does any
-                // pick when the app has nothing saved yet.
-                var effLat = lat, effLon = lon, effCity = city
-                let incomingValid = !(lat == 0 && lon == 0)
-                let nearRiyadh = abs(lat - 24.7136) < 0.5 &&
-                    abs(lon - 46.6753) < 0.5
-                let cityName = (city ?? "").trimmingCharacters(
-                    in: .whitespaces)
-                let looksDefault = !incomingValid || cityName.isEmpty ||
-                    (nearRiyadh && ["الرياض", "Riyadh", "riyadh"]
-                        .contains(cityName))
-                let explicitCity = BridgeInput.bool(o["explicitCity"])
-                    ?? false
-                if looksDefault, !explicitCity,
-                   let saved = SakinaLocation.coordinate {
-                    effLat = saved.latitude
-                    effLon = saved.longitude
-                    effCity = SakinaLocation.city
-                }
-                let changed = pre != SakinaNotify.prePrayerMinutes ||
-                    method != SakinaLocation.prayerMethod ||
-                    school != SakinaLocation.prayerSchool ||
-                    abs(effLat - (SakinaLocation.prayerCoordinate?.latitude ?? 0)) > 0.0001 ||
-                    abs(effLon - (SakinaLocation.prayerCoordinate?.longitude ?? 0)) > 0.0001
-                if pre > 0, SakinaNotify.prePrayerMinutes == 0, changed {
-                    needsAuthorization = true
-                }
-                SakinaNotify.prePrayerMinutes = pre
-                SakinaLocation.savePrayerSettings(
-                    latitude: effLat, longitude: effLon, city: effCity,
-                    method: method, school: school)
-                if !changed {
-                    // Page re-syncs on every load; don't reschedule
-                    // (or re-push state) when nothing actually moved.
-                    return
-                }
+                // Older cached site: do not let its separate
+                // calculation overwrite the shared PrayerContext.
+                return
             case "todayTasksReminders":
                 guard let on = BridgeInput.bool(value) else { return }
                 if on, !SakinaNotify.todayTasksReminders {
@@ -1428,6 +1552,7 @@ struct WebView: UIViewRepresentable {
         /// queue, live position. Pushed on page load, on foreground,
         /// on every native change, and when the page asks.
         func pushPlaybackState() {
+            guard Self.isOfficialPage(webView?.url) else { return }
             guard let track = SakinaState.current else {
                 webView?.evaluateJavaScript(
                     "window.__sakinaNativePlayback && window.__sakinaNativePlayback(null)",
@@ -1447,6 +1572,7 @@ struct WebView: UIViewRepresentable {
                 "nativeActive": SakinaState.nativeActive,
                 "repeatOne": SakinaState.repeatOne,
                 "updatedAt": SakinaState.updatedAt,
+                "sleep": NativePlayer.shared.sleepSnapshot,
             ]
             webView?.callAsyncJavaScript(
                 "if (window.__sakinaNativePlayback) " +
@@ -1465,8 +1591,17 @@ struct WebView: UIViewRepresentable {
                     ... SakinaState.maxTrackSeconds)
             let index = BridgeInput.int(
                 b["index"], in: 0...SakinaState.maxQueueCount)
+            let sleepMode = BridgeInput.string(b["mode"], max: 16)
+            let sleepSeconds = BridgeInput.double(
+                b["seconds"], in: 0...7200) ?? 0
             Task { @MainActor in
                 switch action {
+                case "sleep":
+                    guard let sleepMode,
+                          ["off", "surah", "minutes"].contains(sleepMode)
+                    else { return }
+                    NativePlayer.shared.setSleep(mode: sleepMode,
+                                                 seconds: sleepSeconds)
                 case "seek":
                     if let position {
                         NativePlayer.shared.seek(to: position)
